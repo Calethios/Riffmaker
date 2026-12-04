@@ -1,5 +1,6 @@
 RIFFMAKER - music videos cut to your riffs
 ===========================================
+The full manual with screenshots: "Riffmaker Manual.pdf" (in this folder and in the Start menu).
 
 START:  double-click "Start Riffmaker.bat"
         A black window opens (leave it open) and your browser opens Riffmaker.

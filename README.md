@@ -15,7 +15,7 @@ Everything runs locally. No paid services, no uploads.
 ## Install
 
 1. Download `Riffmaker-Setup-<version>.exe` from [Releases](https://github.com/Calethios/Riffmaker/releases)
-   (about 5 MB).
+   (about 16 MB).
 2. Run it. Windows may say "Windows protected your PC" (the installer isn't signed): click
    **More info → Run anyway**.
 3. Choose the parts. For Forge, Ollama and FramePack you can pick **"I already have it"** and
@@ -38,8 +38,10 @@ and for its parts (only versions tested with Riffmaker).
 
 ## How to use
 
-Double-click the Riffmaker shortcut on the desktop (or `Start Riffmaker.bat`); the app opens in your browser. Step-by-step help is in
-`HOW TO USE.txt`.
+Double-click the Riffmaker shortcut on the desktop (or `Start Riffmaker.bat`); the app opens in your browser.
+
+📖 **[Riffmaker Manual.pdf](Riffmaker%20Manual.pdf)**: the full manual with screenshots of every step (also in the
+Start menu after installing). A short version is in `HOW TO USE.txt`.
 
 ## Licence
 

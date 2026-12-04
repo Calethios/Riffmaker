@@ -62,7 +62,8 @@ Name: "{app}\projects"; Flags: uninsneveruninstall
 Name: "{autodesktop}\Riffmaker"; Filename: "{app}\Start Riffmaker.bat"; WorkingDir: "{app}"
 Name: "{userprograms}\Riffmaker\Riffmaker"; Filename: "{app}\Start Riffmaker.bat"; WorkingDir: "{app}"
 Name: "{userprograms}\Riffmaker\Repair Riffmaker"; Filename: "{app}\installer\repair.bat"; WorkingDir: "{app}"
-Name: "{userprograms}\Riffmaker\How to use"; Filename: "{app}\HOW TO USE.txt"
+Name: "{userprograms}\Riffmaker\Riffmaker manual (PDF)"; Filename: "{app}\Riffmaker Manual.pdf"
+Name: "{userprograms}\Riffmaker\How to use (short)"; Filename: "{app}\HOW TO USE.txt"
 
 [Run]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\installer\setup.ps1"" {code:SetupArgs}"; WorkingDir: "{app}"; StatusMsg: "Downloading and installing the parts (a console window shows the progress)..."; Flags: waituntilterminated
