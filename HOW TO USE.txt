@@ -1,0 +1,174 @@
+RIFFMAKER - music videos cut to your riffs
+===========================================
+
+START:  double-click "Start Riffmaker.bat"
+        A black window opens (leave it open) and your browser opens Riffmaker.
+        If the browser doesn't open, go to:  http://127.0.0.1:7870
+STOP:   close the black window.
+
+UPDATES AND PARTS (box at the top, "Updates and parts")
+   Riffmaker checks GitHub for a newer version when it starts (at most every 6 hours).
+   - "Update Riffmaker": downloads the new version and replaces the program files. Your
+     projects, picture AIs, LoRAs and settings are never touched; the old files are kept in
+     logs\before_update_<version>.zip. Close the black window and start Riffmaker again after.
+   - Parts (Forge, picture AIs, story AI, moving shots, character trainer): only versions
+     that were tested with this Riffmaker are offered ("Update: ..."). Parts you skipped
+     during installation are listed as "Add: ...". Tick them and click "Install / update the
+     ticked parts". Downloads continue where they stopped if the internet drops.
+   - Parts you already had before Riffmaker (your own Forge, Ollama, FramePack) are left
+     alone; Riffmaker only adds its small Forge fix and the models it needs.
+   Folder settings (where Forge, FramePack and Ollama are) are in riffmaker_settings.json.
+
+THE STATUS PANEL (bottom right)
+   Whenever something runs, a small panel shows: what it is doing now, a bar for the
+   current step, an overall bar for the whole job, seconds running, time left and the
+   clock time it should be ready. Below that: graphics card temperature and load, CPU and
+   memory load, and free disk space. It turns orange/red if the card gets very hot
+   (86 C or more) or the disk gets nearly full. Estimates get better every time: Riffmaker
+   remembers how fast this PC really is.
+
+STEPS
+1. Drop in your song (MP3 or WAV) and click "Analyze song".
+   (Or pick an earlier project at the top and click "Open".)
+   - Check the song map: quiet/heavy parts and red "big hit" lines.
+   - If the tempo looks twice too fast or slow, change "Tempo feel" and analyze again.
+1b. Lyrics (optional): add your lyrics .txt (one sung line per line) or paste them.
+   - "Sync automatically": listens to the vocals, writes down what it hears, and matches
+     your lyrics to that (~1-3 min). Lines it really heard are marked "sure".
+     Lines marked "check" or "guessed": click them to hear them, nudge them,
+     or type new times and click "Save typed changes".
+   - "Tap along": press Start, then hit SPACE the moment each red line starts being sung.
+     BACKSPACE undoes a tap. Slow the song down with "Speed" if needed. Then "Save".
+     Best for growls and screams.
+
+2. Your idea, characters and reference art.
+   Write your idea and add reference pictures (backgrounds, mood, style) with "+ Add pictures".
+
+   CHARACTERS (do this first, so characters look the same in every shot):
+   - Fill in the name, "Looks" (face, body, hair) and "Outfit" (stays the same in every
+     shot). 1-3 pictures of the character are optional but help a lot.
+     "What they do in the video" (e.g. "plays a flying-V guitar") makes them perform.
+   - Click "Make character sheet": 18 pictures of that character (poses, angles,
+     close-ups, full body), about 5 minutes.
+   - TICK every picture where the face AND the outfit are right (the box on each picture).
+     Ticks are saved right away. Not happy? Change Looks/Outfit and make a new sheet:
+     ticked pictures are kept.
+   - With 8 or more ticked: "Train character LoRA" (about 25 minutes, the PC is busy
+     during that time). The picture AI then really "knows" this character and draws the
+     same face and outfit in every shot. The note under the buttons says if the LoRA is
+     ready or out of date (when you change the ticks afterwards: train again).
+     "Remove LoRA" deletes it again.
+
+   ART STYLE: "From my reference pictures" copies the look of your Style/Mood pictures;
+   the other choices (oil painting, 70s album cover, black & white horror film, ...) give
+   every shot that look. Pick it BEFORE making character sheets.
+
+   PICTURE AI: which picture model draws everything (one per video, so faces stay the same).
+   "Automatic" (default) picks the best one for the art style:
+   - DreamShaper XL Turbo: painted fantasy (oil painting, album covers, graphic novel,
+     engraving, manuscript, your own reference style). Fast.
+   - RealVisXL V5 Lightning: realistic photos and film stills (Cinematic photo,
+     Black & white horror film): real skin, grime, rust, smoke. Fast.
+   - Animagine XL 4.0: anime look (Dark anime). About 3x slower.
+   You can also pick one yourself; the line under it says what each is good at.
+   Character LoRAs are trained for the picture AI of the project: if you switch it later,
+   train the LoRA again for the best likeness (it says so under the buttons).
+
+   STORY INTERVIEW (optional but recommended):
+   - Open "Story interview" and click "Start the story interview". The AI has looked at
+     the song map, the lyrics and your pictures and asks you questions, one at a time
+     (who is the hero, what happens in the quiet part, how does it end, ...).
+     Click one of the suggested answers or write your own, then "Answer".
+   - "Enough questions - write the story plan" whenever you like (at most 9 questions).
+   - STORY PLAN: a title, the story in a few sentences, things that must NEVER be shown,
+     and one row per part of the song: what happens, the key image, where, who, and a
+     recurring motif (e.g. "the broken sword") that comes back through the video.
+     Change anything in the table and click "Save changes to the plan".
+   - "Use the story plan for the storyboard" (ticked) makes the storyboard follow it.
+     Skip the interview completely if you want: the storyboard then uses only your idea.
+   - "AI checks every picture..." (ticked): after drawing, the AI looks at every preview
+     (wrong hands, missing guitar, wrong number of people, text in the picture, ...) and
+     redraws the bad ones once. Adds about 10 s per shot.
+   Click "Write storyboard". The panel shows each part as it is written and drawn.
+   Repeated parts of the song (chorus 2, chorus 3) echo the look of the first one.
+
+3. Check the storyboard, part by part.
+   - "Show": pick one part of the song (or "All parts"). A card tells you what that part
+     is about. When a part is fine, click "This part looks good" (it gets a check mark).
+   - Click any shot to change what happens in it and "Save & redraw", or
+     "Try another version".
+   - Shots with a warning sign were flagged by the AI check (the caption says what is wrong).
+     "AI check these pictures" checks the part you are looking at again.
+   - REDRAW SEVERAL AT ONCE: open "Redraw several shots at once", tick the shots
+     ("Tick the flagged shots" ticks all warnings), then "New versions of the ticked shots".
+   - "Rewrite part" redoes a whole part with your notes.
+   - Art style / Picture AI at the top of step 3: pick another one and click
+     "Apply art style / picture AI" to redraw all previews (same story).
+   - COMPARE: click a shot, open "Compare the picture AIs on this shot" and click
+     "Draw this shot with each picture AI": the same shot side by side from each model
+     (1-3 minutes). Like one better? Pick it under Picture AI and click Apply.
+   - Movement: each shot has a "Movement" line for the video AI and "Make this shot move?"
+     (Auto / Always / Never). "Make moving clip" makes one moving clip to check
+     (first "Loading the video AI", about 2-3 minutes, then the clip).
+
+4. Make the video.
+   - "Draft" uses the preview pictures: quick check of story + timing.
+   - "Final" draws every picture in full quality, then renders. Start it before bed.
+   - "Final + Enhance": pictures at twice the size, moving clips AI-sharpened, 1440p video.
+     Slowest.
+   - "Film look": light film or old horror film (flicker, dust, scratches, deep blacks).
+   - "Atmosphere": smoke, embers, smoke + embers or falling ash over the picture,
+     stronger in the heavy parts.
+   - "Fix faces": after each final picture, faces are found and redrawn sharper and more
+     like the character (a few seconds per picture with people).
+   - "Effects strength": beat pulse, shake, flashes and a hard zoom punch on the big hits.
+   - Lyrics on screen, title, Shorts clip length/start: as before.
+   - "Moving shots": Key moments (heavy parts) / Every shot / Off.
+     "Moving shots quality": Quick (best on this PC) / Fast / Best.
+     "Time limit for moving shots": Riffmaker fits the clips into that time.
+   - ESTIMATE: under the settings you see the total time, each part (pictures, moving
+     clips, sharpening, rendering), when it will be ready and how much disk space it needs.
+     It counts everything, Enhance included. If the disk is too full, it refuses to start and tells you.
+   - READY BY: pick when it must be finished (e.g. "Ready by 08:00") and click
+     "Best settings for this deadline": Riffmaker picks the best quality that still finishes
+     in time (Enhance or Final, clip quality, time limit) and tells you what it chose.
+   - Your step 4 settings are saved with the project when you click Make video.
+
+PAUSE (step 4): "Pause (safe to shut down)" finishes the current small piece, saves
+   everything and remembers all your step 4 settings. When the panel says "Paused - safe
+   to shut down the PC", you can switch the PC off.
+   NEXT TIME: open the project (step 1, "Open"). Step 4 shows "This video was paused on ..."
+   with your settings back as they were: click "Continue". Everything finished before the
+   pause is reused; it goes on where it stopped.
+
+STOP: the red "Stop" buttons (steps 2, 3 and 4) stop whatever is being made, within
+   a few seconds. Everything finished before the stop is kept. Closing the black window
+   also stops the picture AI and the video AI.
+
+CLEAN UP (bottom of the page): pick a project to see how much space each part uses.
+   "Select all except the finished videos" + "Delete selected" frees most of the space
+   when a video is done. "Delete the whole project" removes everything of that song,
+   its character LoRAs included. It always asks first, and deletes for good.
+
+Stable Diffusion Forge and the storyboard AI start and stop by themselves in the
+background. Everything is saved in the "projects" folder, one folder per song.
+Character LoRAs are in the "loras" folder.
+
+ROUGH TIMES (RTX 4070) - the status panel and step 4 give better, learned numbers
+   Story interview: ~20 s per question; story plan ~1-2 min
+   Storyboard: ~3 min writing + ~6-11 s per preview (+ ~7 s per shot with the AI check)
+   Character sheet (18 pictures): ~5 min
+   Character LoRA training: ~25 min (18 pictures)
+   Final pictures: ~20 s each (x2 with vertical); Enhance: ~70 s each; face fix: +~8 s
+   Moving clips: video AI loading ~2-3 min, then depends on clip length and quality
+   Sharpening moving clips (Enhance): ~1.5 s per video frame
+   Rendering a 4 minute song, 16:9: about 7-8 minutes (film look + smoke + embers: ~2-3x)
+
+ROADMAP
+   Stage 1 (done): song analysis, beat-synced editing, 16:9 + Shorts export
+   Stage 2 (done): idea + reference art -> AI storyboard -> AI pictures
+   Stage 3 (done): lyrics synced to the vocals, with a timing editor
+   Stage 4 (done): moving AI video (FramePack), art styles, Enhance
+   Stage 5 (now): live progress + health, Pause/Continue, story interview, character LoRAs,
+            AI picture check, face fixing, film look, smoke/embers, Ready-by planner,
+            a choice of picture AIs (fantasy / realistic / anime)

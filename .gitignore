@@ -1,0 +1,32 @@
+# Big or private things that stay only on this PC
+venv/
+models/checkpoints/
+projects/
+loras/
+logs/
+windows_certs.pem
+CLAUDE.md
+CONTINUE TONIGHT*.txt
+__pycache__/
+*.pyc
+
+# LoRA trainer: installed by riffmaker/components.py
+tools/lora-trainer/*
+
+# Test outputs (only the small test song + lyrics go up)
+test/*
+!test/test_song.wav
+!test/test_song_vocals.wav
+!test/test_lyrics.txt
+
+# Third-party model files are downloaded, not shared here
+models/
+riffmaker_settings.json
+components/
+components_installed.json
+downloads/
+tools/7zr.exe
+tools/uv/
+installer/stage/
+installer/output/
+tools/download_models.sh

@@ -1,0 +1,72 @@
+{
+ "about": "The outside parts Riffmaker uses, at the versions tested together. The installer installs these; the update checker offers a part again when its version here changes. {root} = Riffmaker's folder, {forge} = the Forge folder.",
+ "components": {
+  "forge": {
+   "label": "Picture maker (Stable Diffusion WebUI Forge)",
+   "kind": "forge", "required": true, "version": "2024-08-11 9001968", "size_gb": 12,
+   "url": "https://github.com/lllyasviel/stable-diffusion-webui-forge/releases/download/latest/webui_forge_cu121_torch231.7z",
+   "sha256": "835d900340946590fffc6f6132777c1cd6b89c53ddc0601b7d92c2ef850c699e", "bytes": 1870203670,
+   "commit": "9001968898187e5baf83ecc3b9e44c6a6a1651a6",
+   "files": [
+    {"url": "https://huggingface.co/h94/IP-Adapter/resolve/main/sdxl_models/ip-adapter-plus_sdxl_vit-h.safetensors",
+     "dest": "{forge}/webui/models/ControlNet/ip-adapter-plus_sdxl_vit-h.safetensors",
+     "sha256": "3f5062b8400c94b7159665b21ba5c62acdcd7682262743d7f2aefedef00e6581", "bytes": 847517512},
+    {"url": "https://huggingface.co/h94/IP-Adapter/resolve/main/sdxl_models/ip-adapter-plus-face_sdxl_vit-h.safetensors",
+     "dest": "{forge}/webui/models/ControlNet/ip-adapter-plus-face_sdxl_vit-h.safetensors",
+     "sha256": "677ad8860204f7d0bfba12d29e6c31ded9beefdf3e4bbd102518357d31a292c1", "bytes": 847517512},
+    {"url": "https://huggingface.co/h94/IP-Adapter/resolve/main/models/image_encoder/model.safetensors",
+     "dest": "{forge}/webui/models/ControlNetPreprocessor/CLIP-ViT-H-14.safetensors",
+     "sha256": "6ca9667da1ca9e0b0f75e46bb030f7e011f44f86cbfb8d5a36590fcd7507b030", "bytes": 2528373448},
+    {"url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
+     "dest": "{forge}/webui/models/RealESRGAN/RealESRGAN_x4plus.pth",
+     "sha256": "4fa0d38905f75ac06eb49a7951b426670021be3018265fd191d2125df9d682f1", "bytes": 67040989}
+   ]
+  },
+  "dreamshaper": {
+   "label": "DreamShaper XL Turbo (standard picture AI, good at everything)",
+   "kind": "file", "required": true, "version": "2.1", "size_gb": 7,
+   "url": "https://huggingface.co/Lykon/dreamshaper-xl-v2-turbo/resolve/main/DreamShaperXL_Turbo_v2_1.safetensors",
+   "dest": "{forge}/webui/models/Stable-diffusion/DreamShaperXL_Turbo_v2_1.safetensors",
+   "sha256": "4496b36d48bfd7cfe4e5dbce3485db567bcefa2bef7238d290dbd45612125083", "bytes": 6939220250
+  },
+  "face_finder": {
+   "label": "Face finder for face fixing",
+   "kind": "file", "required": true, "version": "1", "size_gb": 0.01,
+   "url": "https://huggingface.co/Bingsu/adetailer/resolve/main/face_yolov8n.pt",
+   "dest": "{root}/models/face_yolov8n.pt",
+   "sha256": "70b640f8f60b1cf0dcc72f30caf3da9495eb2fb6509da48c53374ad6806e6a9c", "bytes": 6230011
+  },
+  "realvis": {
+   "label": "RealVisXL V5.0 Lightning (photo look, cinematic and black & white horror)",
+   "kind": "file", "required": false, "version": "5.0", "size_gb": 7,
+   "url": "https://huggingface.co/SG161222/RealVisXL_V5.0_Lightning/resolve/main/RealVisXL_V5.0_Lightning_fp16.safetensors",
+   "dest": "{root}/models/checkpoints/RealVisXL_V5.0_Lightning_fp16.safetensors",
+   "sha256": "fabcadd9330dcc4f9702063428d40b9d4d07168d8acefc819b8d1d9db466b3ec", "bytes": 6938065512
+  },
+  "animagine": {
+   "label": "Animagine XL 4.0 (dark anime look; slower)",
+   "kind": "file", "required": false, "version": "4.0-opt", "size_gb": 7,
+   "url": "https://huggingface.co/cagliostrolab/animagine-xl-4.0/resolve/main/animagine-xl-4.0-opt.safetensors",
+   "dest": "{root}/models/checkpoints/animagine-xl-4.0-opt.safetensors",
+   "sha256": "6327eca98bfb6538dd7a4edce22484a1bbc57a8cff6b11d075d40da1afb847ac", "bytes": 6938350040
+  },
+  "ollama": {
+   "label": "Story AI (Ollama with gemma3 12B): interview, storyboard, picture check",
+   "kind": "ollama", "required": false, "version": "0.40.19", "size_gb": 11,
+   "url": "https://github.com/ollama/ollama/releases/download/v0.40.19/OllamaSetup.exe",
+   "bytes": 1953925384, "model": "gemma3:12b"
+  },
+  "framepack": {
+   "label": "Moving shots (FramePack): the biggest part",
+   "kind": "framepack", "required": false, "version": "cu126_torch26", "size_gb": 45,
+   "url": "https://github.com/lllyasviel/FramePack/releases/download/windows/framepack_cu126_torch26.7z",
+   "bytes": 1811224113,
+   "models": ["hunyuanvideo-community/HunyuanVideo", "lllyasviel/flux_redux_bfl", "lllyasviel/FramePackI2V_HY"]
+  },
+  "lora_trainer": {
+   "label": "Character trainer (LoRA): keeps a character the same in every shot",
+   "kind": "lora_trainer", "required": false, "version": "sd-scripts v0.9.1", "size_gb": 6,
+   "url": "https://github.com/kohya-ss/sd-scripts/archive/refs/tags/v0.9.1.zip"
+  }
+ }
+}

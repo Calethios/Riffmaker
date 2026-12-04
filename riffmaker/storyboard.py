@@ -1,0 +1,710 @@
+"""Stage 2: idea + reference art -> storyboard (one AI picture prompt per shot) -> pictures.
+
+Saved in <project>/storyboard.json so everything can be resumed, edited and re-rendered.
+"""
+import json
+import re
+import random
+import threading
+from pathlib import Path
+
+from . import characters as chars
+from . import forge, llm, planner, stopper
+
+GPU_LOCK = threading.Lock()  # only one big GPU job at a time
+
+PREVIEW_SIZE = (1344, 768)   # 16:9-ish SDXL size; finals reuse the same seed + hires
+TALL_SIZE = (768, 1344)
+
+KINDS = ("character", "background", "mood", "style")
+
+# Art style toggle. None = the look comes from the user's style/mood reference pictures (as before).
+# A preset replaces those: its words go into every prompt and the style pictures stop steering.
+FROM_REFS = "From my reference pictures"
+ART_STYLES = {
+    FROM_REFS: None,
+    "Dark oil painting": "dark fantasy oil painting, visible heavy brushstrokes, chiaroscuro, muted earthy palette, "
+                         "classical old master painting",
+    "70s fantasy album cover": "1970s fantasy album cover art, airbrushed painting, rich saturated colors, "
+                               "glowing sky, retro sword and sorcery illustration",
+    "Black & white engraving": "black and white engraving, intricate cross-hatching, 19th century book illustration, "
+                               "etching, ink on paper, monochrome",
+    "Graphic novel": "dark graphic novel art, bold ink outlines, heavy black shadows, flat muted colors, "
+                     "comic book illustration",
+    "Cinematic photo": "cinematic film still, photorealistic, 35mm film photo, dramatic lighting, "
+                       "shallow depth of field, film grain",
+    "Black & white horror film": "black and white horror film still, photorealistic, cinematic, high contrast, "
+                                 "deep shadows, dim cold light, grimy decayed details, heavy film grain, "
+                                 "1970s gothic horror cinematography, sharp focus",
+    "Dark anime": "dark fantasy anime illustration, cel shading, detailed painted background, dramatic anime film still",
+    "Medieval manuscript": "medieval illuminated manuscript painting, flat perspective, gold leaf details, "
+                           "tempera on parchment, gothic art",
+}
+
+
+def art_style_text(sb):
+    return ART_STYLES.get(sb.get("art_style") or FROM_REFS)
+
+
+# ---------------- storage ----------------
+def path(project):
+    return Path(project) / "storyboard.json"
+
+
+def load(project):
+    p = path(project)
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+def save(project, sb):
+    path(project).write_text(json.dumps(sb, indent=1))
+
+
+# ---------------- references ----------------
+def describe_refs(project, refs, progress=None):
+    """refs = {"characters":[{"name","images","notes"}], "background":{"images","notes"}, "mood":{...}, "style":{...}}
+    Adds AI 'descriptions' next to the user's notes. Cached per image."""
+    cache_p = Path(project) / "ref_descriptions.json"
+    cache = json.loads(cache_p.read_text()) if cache_p.exists() else {}
+    jobs = []
+    for c in refs["characters"]:
+        jobs += [("character", img) for img in c["images"]]
+    for kind in ("background", "mood", "style"):
+        jobs += [(kind, img) for img in refs[kind]["images"]]
+    todo = [(k, i) for k, i in jobs if f"{k}|{i}" not in cache]
+    if todo:
+        llm.start()
+        forge.make_room()
+    for n, (kind, img) in enumerate(todo):
+        stopper.check()
+        if progress:
+            progress(n / max(len(todo), 1), desc=f"Looking at your {kind} reference {n + 1}/{len(todo)}")
+        cache[f"{kind}|{img}"] = llm.describe(img, kind)
+        cache_p.write_text(json.dumps(cache, indent=1))
+    for c in refs["characters"]:
+        c["descriptions"] = [cache[f"character|{i}"] for i in c["images"]]
+    for kind in ("background", "mood", "style"):
+        refs[kind]["descriptions"] = [cache[f"{kind}|{i}"] for i in refs[kind]["images"]]
+    return refs
+
+
+def _char_text(c):
+    parts = [c.get("notes", "").strip()] + c.get("descriptions", [])[:1]
+    return ", ".join(p for p in parts if p)
+
+
+def _group_text(refs, kind, limit=2):
+    g = refs[kind]
+    parts = [g.get("notes", "").strip()] + g.get("descriptions", [])[:limit]
+    return "; ".join(p for p in parts if p)
+
+
+# ---------------- writing the storyboard ----------------
+OUTLINE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "visual_style": {"type": "string"},
+        "sections": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "section": {"type": "integer"},
+                "scene": {"type": "string"},
+                "key_image": {"type": "string"},
+                "location": {"type": "string"},
+                "characters": {"type": "array", "items": {"type": "string"}},
+                "motif": {"type": "string"},
+            },
+            "required": ["section", "scene", "key_image", "location", "characters", "motif"]}},
+        "motifs": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["title", "visual_style", "sections", "motifs"],
+}
+
+SYSTEM = ("You are a music video director for epic heavy metal and doom metal. You plan videos shot by shot "
+          "so they follow the music: quiet passages get slow, wide, atmospheric images; heavy riffs get "
+          "dramatic, dynamic, close, powerful images. You keep characters, places and style consistent, "
+          "and you tell a clear visual story from start to end. Keep everything suitable for YouTube "
+          "(no nudity, no gore close-ups).")
+
+
+def _fmt(t):
+    return f"{int(t) // 60}:{int(t) % 60:02d}"
+
+
+def _song_table(analysis, shots):
+    rows = []
+    for i, s in enumerate(analysis["sections"]):
+        n = sum(1 for sh in shots if sh["section"] == i)
+        rows.append(f"Section {i}: {_fmt(s['start'])}-{_fmt(s['end'])}, part {s['label']}, "
+                    f"{s['energy']} energy, {n} shots")
+    return "\n".join(rows)
+
+
+def _refs_text(refs):
+    lines = []
+    for c in refs["characters"]:
+        lines.append(f"- Character \"{c['name']}\": {_char_text(c) or 'no description'}"
+                     + (f". PERFORMS IN THE VIDEO: {c['performs']}" if c.get("performs") else ""))
+    for kind in ("background", "mood", "style"):
+        t = _group_text(refs, kind)
+        if t:
+            lines.append(f"- {kind.capitalize()} reference: {t}")
+    return "\n".join(lines) or "- none given"
+
+
+def write_outline(analysis, shots, idea, refs, lyrics=None, art_style=None):
+    user = (f"VIDEO IDEA from the band:\n{idea}\n\nREFERENCE ART (descriptions):\n{_refs_text(refs)}\n\n"
+            f"SONG STRUCTURE ({_fmt(analysis['duration'])}, {analysis['tempo']:.0f} BPM). Parts with the same "
+            f"letter sound alike and should feel visually related:\n{_song_table(analysis, shots)}\n\n")
+    if lyrics:
+        user += f"LYRICS, per section (let each section's imagery follow what is sung in it):\n{lyrics}\n\n"
+    user += ("Write the outline: one entry per section, in order, with what happens (scene), the one strongest "
+             "picture of that section (key_image, described visually), where (location), which named characters "
+             "appear (use only the character names above, or an empty list), and its recurring motif (or empty). "
+             "motifs = 1-3 recurring images that return like a chorus; sections with the same part letter reuse "
+             "their motif so repeats feel familiar (a visual rhyme). "
+             "Build the story so the biggest visual moments land on the heaviest sections. "
+             "visual_style = one line of image-generator style keywords combining the style and mood references.")
+    if art_style:
+        user += f" The band chose this art style, so visual_style must fit it: {art_style}."
+    if any(c.get("performs") for c in refs["characters"]):
+        user += (" Characters marked PERFORMS are the band in this video: plan sections where they perform "
+                 "(especially heavy parts and sung parts), mixed with the story.")
+    out = llm.chat(SYSTEM, user, schema=OUTLINE_SCHEMA, temperature=0.8)
+    by_idx = {s["section"]: s for s in out.get("sections", [])}
+    fixed = []
+    for i, _ in enumerate(analysis["sections"]):
+        s = by_idx.get(i) or (out["sections"][i] if i < len(out.get("sections", [])) else None)
+        fixed.append(s or {"section": i, "scene": "", "key_image": "", "location": "", "characters": [],
+                           "motif": ""})
+        fixed[-1]["section"] = i
+    out["sections"] = fixed
+    return out
+
+
+def _shots_schema(n):
+    return {
+        "type": "object",
+        "properties": {"shots": {"type": "array", "minItems": n, "maxItems": n, "items": {
+            "type": "object",
+            "properties": {
+                "description": {"type": "string"},
+                "prompt": {"type": "string"},
+                "motion": {"type": "string"},
+                "characters": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["description", "prompt", "motion", "characters"]}}},
+        "required": ["shots"],
+    }
+
+
+def _repeat_note(analysis, outline, sec_idx):
+    """Repeating parts (same part letter, e.g. every chorus) echo the look of their first appearance."""
+    label = analysis["sections"][sec_idx]["label"]
+    for j in range(sec_idx):
+        if analysis["sections"][j]["label"] == label:
+            first = outline["sections"][j]
+            what = first.get("key_image") or first.get("scene", "")
+            return (f"This part REPEATS the music of section {j + 1}: echo its look so the repeat feels "
+                    f"familiar (same kind of framing and motif), but move the story on. Section {j + 1} showed: "
+                    f"{what}\n")
+    return ""
+
+
+def write_section_shots(analysis, outline, sec_idx, sec_shots, refs, notes="", lyrics=None):
+    sec = analysis["sections"][sec_idx]
+    o = outline["sections"][sec_idx]
+    prev_scene = outline["sections"][sec_idx - 1]["scene"] if sec_idx > 0 else "(video starts here)"
+    next_scene = outline["sections"][sec_idx + 1]["scene"] if sec_idx + 1 < len(outline["sections"]) else "(video ends)"
+    shot_lines = "\n".join(
+        f"Shot {k + 1}: {sh['end'] - sh['start']:.1f} s, intensity {sh['intensity']:.1f}"
+        for k, sh in enumerate(sec_shots))
+    names = ", ".join(c["name"] + (f" (performs: {c['performs']})" if c.get("performs") else "")
+                      for c in refs["characters"]) or "none"
+    user = (f"VIDEO: {outline.get('title', '')}\nSTYLE: {outline.get('visual_style', '')}\n"
+            + (f"WHOLE STORY: {outline['story']}\n" if outline.get("story") else "")
+            + f"CHARACTERS AVAILABLE: {names}\n\n"
+            f"Previous section: {prev_scene}\nTHIS SECTION ({sec['energy']} energy, part {sec['label']}): "
+            f"{o['scene']}\nLocation: {o['location']}\n"
+            + (f"KEY IMAGE of this section (make its most intense shot exactly this picture): {o['key_image']}\n"
+               if o.get("key_image") else "")
+            + (f"RECURRING MOTIF to show in at least one shot: {o['motif']}\n" if o.get("motif") else "")
+            + _repeat_note(analysis, outline, sec_idx)
+            + f"Next section: {next_scene}\n\n"
+            f"Write exactly {len(sec_shots)} shots for this section:\n{shot_lines}\n\n")
+    if outline.get("avoid"):
+        user += f"NEVER SHOW: {outline['avoid']}\n\n"
+    if lyrics:
+        user += f"Lyrics sung during this section:\n{lyrics}\n\n"
+    if notes:
+        user += f"THE BAND'S NOTES FOR THIS SECTION (follow them):\n{notes}\n\n"
+    user += ("For each shot:\n"
+             "- description: one short plain-English sentence for the band to read.\n"
+             "- prompt: comma-separated keywords for an image generator: shot type (extreme wide shot, "
+             "wide shot, medium shot, close-up, low angle...), subject and action, setting details, lighting. "
+             "Start with the MAIN SUBJECT of the picture. Refer to the named characters only by their name; "
+             "their looks and outfit are added automatically and must stay the same in every shot, so NEVER "
+             "describe their clothes, armor, hair or face. Any other creature, monster or person must be described "
+             "explicitly and visually (e.g. 'colossal stone giant with glowing red eyes'), and if it is the "
+             "focus of the shot, put it first. "
+             "Do not include style words (added automatically). 15-35 words.\n"
+             "- motion: one sentence for an AI video model saying how the PEOPLE and CREATURES in the picture "
+             "move, with clear big body movement: walking, swinging a sword, raising arms, turning, dancing, "
+             "headbanging, strumming a guitar, hitting drums, singing or screaming into a microphone. "
+             "Then the moving elements (fire, smoke, hair, cloth, debris) and the camera. "
+             "e.g. 'The knight swings his sword overhead and charges forward, cloak whipping, embers flying.' "
+             "Never only the scenery or the camera: someone must move. Calmer in quiet parts, wild and powerful "
+             "in heavy parts. Use plain descriptions, not character names. 15-30 words.\n"
+             "- characters: names of characters visible in that shot, EXACTLY as written in the character list.\n"
+             "Characters marked PERFORMS must be shown performing in many shots, especially in heavy parts "
+             "and while lyrics are sung: put the performance with its instrument or microphone in the prompt "
+             "(e.g. 'medium shot, Aldric playing a flying-V electric guitar on a cliff') and in the motion. "
+             "Vary the framing between shots. Higher intensity = closer, more dramatic, more motion.")
+    out = llm.chat(SYSTEM, user, schema=_shots_schema(len(sec_shots)), temperature=0.85)
+    got = out.get("shots", [])
+    while len(got) < len(sec_shots):
+        got.append(dict(got[-1]) if got else {"description": o["scene"], "prompt": o["scene"], "characters": []})
+    return got[:len(sec_shots)]
+
+
+def _section_lyrics(analysis, lyric_lines, i):
+    sec = analysis["sections"][i]
+    return "\n".join(l["text"] for l in (lyric_lines or []) if l["start"] < sec["end"] and l["end"] > sec["start"])
+
+
+def _all_lyrics(analysis, lyric_lines):
+    if not lyric_lines:
+        return None
+    out = []
+    for i, _ in enumerate(analysis["sections"]):
+        t = _section_lyrics(analysis, lyric_lines, i)
+        out.append(f"[Section {i}]\n{t if t else '(instrumental)'}")
+    return "\n".join(out)
+
+
+def write_storyboard(project, analysis, idea, refs, pace=1.0, lyric_lines=None, progress=None,
+                     art_style=FROM_REFS, outline=None, on_stage=None):
+    """outline: the story plan from the interview (else the AI writes the outline itself).
+    on_stage(label): called when the job moves on (status panel)."""
+    with GPU_LOCK:
+        llm.start()
+        forge.make_room()
+        if progress:
+            progress(0.02, desc="Planning shots on the music")
+        shots = planner.plan_shots(analysis, pace=pace)
+        if outline is None:
+            if on_stage:
+                on_stage("Writing the story outline")
+            if progress:
+                progress(0.05, desc="Writing the story outline")
+            outline = write_outline(analysis, shots, idea, refs, _all_lyrics(analysis, lyric_lines),
+                                    art_style=ART_STYLES.get(art_style))
+        if on_stage:
+            on_stage("Writing the shots")
+        n_sec = len(analysis["sections"])
+        for i in range(n_sec):
+            if progress:
+                progress(i / n_sec, desc=f"Writing shots for part {i + 1}/{n_sec}")
+            sec_shots = [s for s in shots if s["section"] == i]
+            if not sec_shots:
+                continue
+            stopper.check()
+            sec_lyr = _section_lyrics(analysis, lyric_lines, i) or None
+            for sh, w in zip(sec_shots, write_section_shots(analysis, outline, i, sec_shots, refs, lyrics=sec_lyr)):
+                sh.update(description=w["description"], prompt=w["prompt"], characters=match_characters(w["characters"], refs),
+                          motion=w.get("motion", ""))
+        rng = random.Random()
+        for sh in shots:
+            sh["seed"] = rng.randint(1, 2**31 - 1)
+            sh["preview"] = sh["image"] = sh["image_tall"] = sh["clip"] = sh["clip_tall"] = None
+        sb = {"idea": idea, "refs": refs, "pace": pace, "outline": outline, "shots": shots,
+              "used_lyrics": bool(lyric_lines), "art_style": art_style}
+        save(project, sb)
+        llm.unload()
+        return sb
+
+
+def match_characters(names, refs):
+    """The story AI sometimes shortens or changes a name ("Knight" for "Old knight"). Map every name to the
+    user's character it means, so the shot gets that character's sheet pictures, outfit and LoRA."""
+    known = [c["name"] for c in refs.get("characters", []) if c.get("name")]
+    out = []
+    for n in names or []:
+        low = (n or "").strip().lower()
+        hit = next((k for k in known if k.lower() == low), None)
+        if not hit and low:
+            words = set(re.findall(r"[a-z]+", low)) - {"the", "a", "an", "old", "young", "of"}
+            cands = [k for k in known if low in k.lower() or k.lower() in low
+                     or words & (set(re.findall(r"[a-z]+", k.lower())) - {"the", "a", "an", "of"})]
+            if len(cands) == 1:
+                hit = cands[0]
+        name = hit or n
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def rewrite_section(project, analysis, sb, sec_idx, notes, lyric_lines=None, progress=None):
+    with GPU_LOCK:
+        llm.start()
+        forge.make_room()
+        if progress:
+            progress(0.1, desc=f"Rewriting section {sec_idx + 1}")
+        sec_shots = [s for s in sb["shots"] if s["section"] == sec_idx]
+        new = write_section_shots(analysis, sb["outline"], sec_idx, sec_shots, sb["refs"], notes=notes,
+                                  lyrics=_section_lyrics(analysis, lyric_lines, sec_idx) or None)
+        rng = random.Random()
+        for sh, w in zip(sec_shots, new):
+            sh.update(description=w["description"], prompt=w["prompt"], characters=match_characters(w["characters"], sb["refs"]),
+                      motion=w.get("motion", ""), seed=rng.randint(1, 2**31 - 1), preview=None, image=None,
+                      image_tall=None, clip=None, clip_tall=None)
+        save(project, sb)
+        llm.unload()
+        return [s["id"] for s in sec_shots]
+
+
+# ---------------- prompts + references for a shot ----------------
+PERFORM_WORDS = ("guitar", "bass", "drum", "microphone", " mic", "sing", "scream", "growl", "perform", "shred",
+                 "keyboard", "dance", "dancing", "instrument", "headbang", "stage")
+
+
+def is_performing(shot):
+    t = f" {shot.get('prompt', '')} {shot.get('motion', '')} {shot.get('description', '')}".lower()
+    return any(w in t for w in PERFORM_WORDS)
+
+
+def full_prompt(sb, shot):
+    """Action first (the image AI listens most to the start of a prompt), then looks, mood, style.
+    The image AI doesn't know names, so names become a short label like 'old knight'."""
+    refs = sb["refs"]
+    text = shot.get("prompt", "")
+    extras = []
+    perform = []
+    loras = []
+    for c in refs["characters"]:
+        name, look = c["name"], _char_text(c)
+        if not name:
+            continue
+        short = c.get("notes", "").strip() or ", ".join(look.split(",")[:3]) or "a figure"
+        lora = c.get("lora")
+        if lora:  # the character's own trained LoRA: its trigger word calls up exactly that person
+            short = f"{lora['trigger']} {short}"
+        named = name.lower() in text.lower()
+        while name.lower() in text.lower():
+            i = text.lower().index(name.lower())
+            text = text[:i] + short + text[i + len(name):]
+        if not (named or name in shot.get("characters", [])):
+            continue
+        if lora:
+            loras.append(f"<lora:{lora['name']}:{lora.get('weight', 0.85)}>")
+        if c.get("performs") and is_performing(shot):
+            # the image AI drops instruments easily: put the performance first, with extra weight
+            perform.append(f"({short} {c['performs']}:1.35)")
+        outfit = (c.get("outfit") or "").strip()
+        if outfit:  # fixed outfit from the character sheet: the same words in every shot
+            extras.append(f"({outfit}:1.15)")
+        desc = (c.get("descriptions") or [""])[0]
+        if desc:  # the notes are already in the label; add a compact description (fewer items when performing)
+            n_items = (3 if outfit else 6) if perform else (5 if outfit else 10)
+            extras.append(", ".join(p.strip() for p in desc.split(",")[:n_items]))
+    text = ", ".join(perform + [text]) if perform else text
+    preset = art_style_text(sb)
+    if preset:  # art style toggle: the preset decides the look (mood notes still set the atmosphere)
+        mood = refs["mood"].get("notes", "").strip()
+        parts = [text] + extras + [mood, preset, "highly detailed, cinematic composition"]
+    else:
+        style = sb["outline"].get("visual_style", "")
+        mood = _group_text(refs, "mood", 1)
+        parts = [text] + extras + [mood, style, "masterpiece, highly detailed, cinematic composition"]
+    return ", ".join(p.strip(" ,") for p in parts + loras if p and p.strip(" ,"))
+
+
+def shot_refs(sb, shot):
+    """Which reference pictures steer this shot (via IP-Adapter)."""
+    refs = sb["refs"]
+    out = []
+    preset = art_style_text(sb)
+    style_imgs = [] if preset else refs["style"]["images"] + refs["mood"]["images"]
+    if style_imgs:
+        out.append((style_imgs[shot["id"] % len(style_imgs)], "style", 0.5))
+    p = shot.get("prompt", "").lower()
+    close = any(w in p for w in ("close-up", "close up", "closeup", "portrait", "medium close", "face"))
+    char_refs = []
+    for c in refs["characters"]:
+        if not (c["name"] in shot.get("characters", []) or c["name"].lower() in p):
+            continue
+        light = c.get("performs") and is_performing(shot)  # lighter, so the instrument and pose survive
+        appr = c.get("approved") or []
+        if appr and c.get("lora"):
+            # the LoRA already knows the face and outfit: only a light nudge, so poses stay free
+            if close:
+                char_refs.append((chars.best_face(appr), "face", 0.25 if light else 0.35))
+            else:
+                char_refs.append((chars.best_full_body(appr), "look", 0.2 if light else 0.25, 0.35))
+        elif appr:
+            # approved character sheet: face on close shots, the whole look (outfit) on all other shots
+            if close:
+                char_refs.append((chars.best_face(appr), "face", 0.4 if light else 0.55))
+            else:
+                char_refs.append((chars.best_full_body(appr), "look", 0.35 if light else 0.45, 0.25))
+        elif close and c["images"]:
+            # face steering only on close shots; on wide/action shots it drags every frame into a portrait.
+            char_refs.append((c["images"][0], "face", 0.35 if light else 0.5))
+    out = char_refs[:2] + out[:3 - min(len(char_refs), 2)]
+    bg = [] if preset else refs["background"]["images"]  # background pictures also carry their art style
+    if bg and not shot.get("characters") and len(out) < 3:
+        out.append((bg[shot["section"] % len(bg)], "style", 0.3))
+    return out
+
+
+# ---------------- pictures ----------------
+def _ensure_forge(progress, project=None, art_style=None):
+    """Start Forge with the project's picture model loaded; returns the model title."""
+    from . import pictureai
+    llm.unload()
+    key = pictureai.for_project(project, art_style) if project else None
+    model = forge.ensure_model(key, progress=progress)  # starts Forge with the project's picture AI
+    forge.reload_model()
+    return model
+
+
+def sync_loras(project, sb):
+    """Copy each character's trained LoRA (characters.json) into the storyboard, so prompts use it."""
+    changed = False
+    for sh in sb["shots"]:
+        fixed = match_characters(sh.get("characters"), sb["refs"])
+        if fixed != sh.get("characters"):
+            sh["characters"] = fixed
+            changed = True
+    for c in sb["refs"]["characters"]:
+        lora = chars.get(project, c.get("slot", 0)).get("lora") if c.get("slot") else None
+        if lora and not chars.lora_ready(lora):
+            lora = None
+        if c.get("lora") != lora:
+            c["lora"] = lora
+            changed = True
+        appr = [p for p in chars.get(project, c.get("slot", 0)).get("approved", []) if Path(p).exists()]
+        if c.get("slot") and appr and appr != c.get("approved"):
+            c["approved"] = appr
+            changed = True
+    if any(c.get("lora") for c in sb["refs"]["characters"]):
+        forge.refresh_loras()
+    return changed
+
+
+def make_previews(project, sb, ids=None, new_seed=False, progress=None):
+    project = Path(project)
+    (project / "previews").mkdir(exist_ok=True)
+    sync_loras(project, sb)
+    targets = [s for s in sb["shots"] if ids is None or s["id"] in ids]
+    if ids is None:
+        targets = [s for s in targets if not s.get("preview")]
+    with GPU_LOCK:
+        model = _ensure_forge(progress, project, sb.get("art_style"))
+        for n, sh in enumerate(targets):
+            stopper.check()
+            if progress:
+                progress(n / max(len(targets), 1), desc=f"Preview picture {n + 1}/{len(targets)}")
+            if new_seed:
+                sh["seed"] = random.randint(1, 2**31 - 1)
+            img, seed = forge.txt2img(full_prompt(sb, sh), *PREVIEW_SIZE, seed=sh["seed"],
+                                      refs=shot_refs(sb, sh), model_title=model)
+            sh["seed"] = seed
+            p = project / "previews" / f"shot_{sh['id']:03d}_{seed}.jpg"
+            img.thumbnail((768, 768))
+            img.save(p, quality=88)
+            sh["preview"] = str(p)
+            # approved look changed -> finals and motion clips need redoing
+            sh["image"] = sh["image_tall"] = sh["clip"] = sh["clip_tall"] = None
+            save(project, sb)
+    return sb
+
+
+def compare_models(project, sb, shot_id, keys, progress=None):
+    """Draw one shot with each picture AI in `keys` (same prompt, same seed). Returns [(key, picture path)].
+    Doesn't change the storyboard."""
+    project = Path(project)
+    (project / "previews").mkdir(exist_ok=True)
+    sync_loras(project, sb)
+    sh = sb["shots"][int(shot_id)]
+    out = []
+    with GPU_LOCK:
+        _ensure_forge(progress, project, sb.get("art_style"))
+        for n, key in enumerate(keys):
+            stopper.check()
+            from . import pictureai
+            if progress:
+                progress(n / len(keys), desc=f"Loading {pictureai.label(key)} and drawing shot {sh['id'] + 1} "
+                                             f"({n + 1}/{len(keys)})")
+            model = forge.ensure_model(key)
+            if model != pictureai.MODELS[key]["file"]:
+                continue  # Forge couldn't load it
+            img, _ = forge.txt2img(full_prompt(sb, sh), *PREVIEW_SIZE, seed=sh["seed"], refs=shot_refs(sb, sh),
+                                   model_title=model)
+            p = project / "previews" / f"compare_{sh['id']:03d}_{key}.jpg"
+            img.thumbnail((768, 768))
+            img.save(p, quality=88)
+            out.append((key, str(p)))
+    return out
+
+
+def restyle(project, sb, art_style, progress=None):
+    """Art style toggle after the storyboard exists: same story and seeds, new look; redraws all previews."""
+    sb["art_style"] = art_style
+    for sh in sb["shots"]:
+        sh["preview"] = sh["image"] = sh["image_tall"] = sh["clip"] = sh["clip_tall"] = None
+    save(project, sb)
+    return make_previews(project, sb, progress=progress)
+
+
+def _face_ref(sb, sh):
+    for c in sb["refs"]["characters"]:
+        if c["name"] in sh.get("characters", []) and c.get("approved"):
+            return chars.best_face(c["approved"])
+    return None
+
+
+def make_finals(project, sb, tall=True, progress=None, wide=True, ids=None, enhance=False, tall_ids=None,
+                facefix=False):
+    """Full-quality pictures: 16:9 from the approved preview seed, plus 9:16 versions.
+    ids limits it to some shots; tall_ids limits only the 9:16 pictures (e.g. the shots inside the Shorts clip).
+    enhance = twice the size with extra detail (pictures already enhanced are kept).
+    facefix = find the faces and redraw them sharper (and more like the character)."""
+    from . import facefix as ff
+    project = Path(project)
+    (project / "final_pictures").mkdir(exist_ok=True)
+    sync_loras(project, sb)
+    shots = [s for s in sb["shots"] if ids is None or s["id"] in ids]
+
+    def todo(s, key):
+        return not s.get(key) or (enhance and not s.get(key + "_hq"))
+    jobs = [(s, "wide") for s in shots if todo(s, "image")] if wide else []
+    if tall:
+        jobs += [(s, "tall") for s in shots if todo(s, "image_tall") and (tall_ids is None or s["id"] in tall_ids)]
+    if not jobs:
+        return sb
+    facefix = facefix and ff.available()
+    with GPU_LOCK:
+        model = _ensure_forge(progress, project, sb.get("art_style"))
+        for n, (sh, kind) in enumerate(jobs):
+            stopper.check()
+            if progress:
+                progress(n / max(len(jobs), 1), desc=f"Final picture {n + 1}/{len(jobs)} ({'16:9' if kind == 'wide' else '9:16'})")
+            size = PREVIEW_SIZE if kind == "wide" else TALL_SIZE
+            prompt = full_prompt(sb, sh)
+            img, _ = forge.txt2img(prompt, *size, seed=sh["seed"], refs=shot_refs(sb, sh),
+                                   hires=True, enhance=enhance, model_title=model)
+            if facefix:
+                if progress:
+                    progress(n / max(len(jobs), 1), desc=f"Final picture {n + 1}/{len(jobs)}: fixing faces")
+                img, _ = ff.fix(img, prompt, face_ref=_face_ref(sb, sh), seed=sh["seed"], model_title=model)
+            key = "image" if kind == "wide" else "image_tall"
+            p = project / "final_pictures" / f"shot_{sh['id']:03d}_{kind}{'_hq' if enhance else ''}.png"
+            img.save(p)
+            sh[key] = str(p)
+            sh[key + "_hq"] = enhance
+            save(project, sb)
+    return sb
+
+
+# ---------------- AI picture check ----------------
+CHECK_SCHEMA = {"type": "object",
+                "properties": {"people_visible": {"type": "integer"}, "same_person_twice": {"type": "boolean"}, "face_in_wrong_place": {"type": "boolean"},
+                               "broken_body": {"type": "boolean"}, "main_subject_missing": {"type": "boolean"},
+                               "text_in_picture": {"type": "boolean"},
+                               "score": {"type": "integer"}, "problems": {"type": "string"}},
+                "required": ["people_visible", "same_person_twice", "face_in_wrong_place", "broken_body", "main_subject_missing",
+                             "text_in_picture", "score", "problems"]}
+# clear mistakes: any of these makes the picture "bad" (it gets redrawn), whatever the score
+CHECK_FLAGS = {"same_person_twice": "the same character appears twice",
+               "face_in_wrong_place": "a face where no face belongs",
+               "broken_body": "broken body or hands",
+               "main_subject_missing": "the main subject is missing",
+               "text_in_picture": "text in the picture"}
+
+
+def check_picture(sb, sh):
+    """The story AI looks at a preview: does it show what the shot should show, are the characters right,
+    is anything broken? Returns (score 1-10, problems)."""
+    want = [f"What should happen: {sh.get('description', '')}", f"Picture instructions: {sh.get('prompt', '')}"]
+    for c in sb["refs"]["characters"]:
+        if c["name"] in sh.get("characters", []):
+            want.append(f"{c['name']} must look like: {c.get('notes', '')}"
+                        + (f", wearing {c['outfit']}" if c.get("outfit") else ""))
+    if art_style_text(sb):
+        want.append(f"Art style: {art_style_text(sb)}")
+    named = [c["name"] for c in sb["refs"]["characters"] if c["name"] in sh.get("characters", [])]
+    if named:
+        want.append("Named characters in this shot, each exactly ONCE: " + ", ".join(named)
+                    + ". Any other person only if the instructions mention them.")
+    user = ("Check this storyboard picture for clear mistakes.\n" + "\n".join(want) +
+            "\n\nAnswer each question by looking carefully:\n"
+            "- people_visible: how many people or human figures can you see (count them)?\n"
+            "- same_person_twice: does the same named character appear two or more times in the picture?\n"
+            "- face_in_wrong_place: is there a face on armor, clothing, a shield, a rock or anything else that "
+            "is not a head?\n"
+            "- broken_body: extra or missing limbs, melted face, broken hands, bodies merged together?\n"
+            "- main_subject_missing: is the main subject or creature of the shot missing?\n"
+            "- text_in_picture: clearly readable letters, words or a watermark logo (brush strokes, cracks "
+            "and texture are NOT text)?\n"
+            "Then score 1-10 how well it shows the shot (10 = exactly right). Matters of taste (lighting, how "
+            "clean or worn things look, mood) don't lower the score. problems = what is clearly wrong in at "
+            "most 15 words, or empty.")
+    out = llm.chat("You are a careful picture checker for a music video storyboard.", user,
+                   images=[sh["preview"]], schema=CHECK_SCHEMA, temperature=0.1)
+    problems = " ".join(out.get("problems", "").split())
+    problems = (problems[:160] + "…") if len(problems) > 160 else problems
+    score = max(1, min(10, int(out.get("score", 5))))
+    # (text is only reported, not a reason to redraw: the checker sometimes imagines watermarks)
+    flags = [txt for k, txt in CHECK_FLAGS.items() if out.get(k) and k != "text_in_picture"]
+    if named and re.search(r"\b(two|2|three|several|multiple|duplicate[sd]?) (knights|men|women|figures|copies|"
+                           r"versions)\b|\bappears? twice\b|\bduplicated?\b|instead of one", problems.lower()):
+        flags.insert(0, CHECK_FLAGS["same_person_twice"])
+    others = re.search(r"\b(crowd|people|villagers|army|soldiers|warriors|knights|men|women|figures|band|monks|"
+                       r"riders|enemies|two|three|pair|group)\b",
+                       (sh.get("description", "") + " " + sh.get("prompt", "")).lower())
+    if named and not others and int(out.get("people_visible") or 0) > len(named) and not flags:
+        flags.append(f"{out.get('people_visible')} people instead of {len(named)}")
+    if out.get("text_in_picture") and not flags:
+        problems = "maybe text in the picture" + (f". {problems}" if problems else "")
+    if flags:
+        score = min(score, 4)
+        problems = "; ".join(flags) + (f". {problems}" if problems else "")
+    return score, problems
+
+
+def check_and_fix(project, sb, ids=None, progress=None, threshold=6, rounds=1):
+    """Checks the previews (ids, or all) and redraws the bad ones with a new seed (then checks those again).
+    Returns (number checked, number redrawn, list of shots still not good)."""
+    project = Path(project)
+    targets = [s["id"] for s in sb["shots"] if s.get("preview") and (ids is None or s["id"] in ids)]
+    n_checked = len(targets)
+    redrawn = 0
+    still_bad = []
+    for rnd in range(rounds + 1):
+        bad = []
+        with GPU_LOCK:
+            # the picture checker needs ~10 GB of graphics memory: Forge's leftovers don't fit next to it
+            forge.free_vram()
+            forge.stop()
+            llm.start()
+            for n, sid in enumerate(targets):
+                stopper.check()
+                sh = sb["shots"][sid]
+                if progress:
+                    progress(n / max(len(targets), 1),
+                             desc=f"AI checks picture {n + 1}/{len(targets)}" + (" (after redraw)" if rnd else ""))
+                score, problems = check_picture(sb, sh)
+                sh["check"] = {"score": score, "problems": problems}
+                if score < threshold:
+                    bad.append(sid)
+            save(project, sb)
+            llm.unload()
+        if not bad or rnd == rounds:
+            still_bad = bad
+            break
+        make_previews(project, sb, ids=set(bad), new_seed=True, progress=progress)
+        redrawn += len(bad)
+        targets = bad
+    return n_checked, redrawn, still_bad
