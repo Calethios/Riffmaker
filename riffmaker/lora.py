@@ -29,12 +29,28 @@ def available():
     return PY.exists() and SCRIPT.exists()
 
 
-def steps_for(n_pictures):
-    return int(min(max(n_pictures * 90, 900), 1600))
+def steps_for(n_pictures, more=False):
+    steps = min(max(n_pictures * 90, 900), 1600)
+    return int(min(steps * 1.5, 2400) if more else steps)
 
 
-def estimate(n_pictures):
-    return jobstatus.speed("lora_prep") + steps_for(n_pictures) * jobstatus.speed("lora_step")
+def estimate(n_pictures, more=False):
+    t = jobstatus.speed("lora_prep") + steps_for(n_pictures, more) * jobstatus.speed("lora_step")
+    if more:  # + the test sheet (picture AI start, 6 pictures, the likeness check)
+        t += jobstatus.speed("forge_start") + len(TEST_POSES) * (jobstatus.speed("sheet") + jobstatus.speed("check")) + 60
+    return t
+
+
+# "Train more": after training, 6 pictures in poses and places the sheet didn't have, so the band can see
+# whether the LoRA really learned the character (and each gets a "looks like" score).
+TEST_POSES = [
+    ("close-up portrait, looking at the camera, soft side light", (1024, 1024), "plain dark background"),
+    ("medium shot, walking through a dark forest at night", (1216, 832), "dark forest, moonlight"),
+    ("full body shot, standing on a cliff in strong wind, seen from below", (832, 1216), "stormy sky"),
+    ("medium shot, three-quarter view, sitting by a campfire", (1216, 832), "campfire light, night"),
+    ("close-up portrait, side profile, dramatic rim light", (1024, 1024), "dark background"),
+    ("wide shot, the whole figure standing in a ruined cathedral", (1216, 832), "ruined gothic cathedral, dust in the light"),
+]
 
 
 def _names(project, slot):
@@ -53,8 +69,9 @@ def _kill():
 stopper.on_stop(_kill)
 
 
-def train(project, slot, progress=None):
+def train(project, slot, progress=None, more=False):
     """Trains the LoRA for character `slot` on its approved pictures. Caller holds storyboard.GPU_LOCK.
+    more = "Train more": 1.5x the steps and twice the detail (network size), then a test sheet.
     Returns the lora dict saved in characters.json."""
     global _proc
     project = Path(project).resolve()
@@ -63,7 +80,8 @@ def train(project, slot, progress=None):
     if len(pics) < MIN_PICTURES:
         raise RuntimeError(f"Tick at least {MIN_PICTURES} good pictures first (now {len(pics)}).")
     name, trigger = _names(project, slot)
-    steps = steps_for(len(pics))
+    steps = steps_for(len(pics), more)
+    dim, alpha = ("32", "16") if more else ("16", "8")
 
     # the training pictures + captions. Things that stay the same (face, outfit) are NOT in the caption,
     # so they are learned into the trigger word; what changes (pose, background) is.
@@ -91,7 +109,7 @@ def train(project, slot, progress=None):
            "--train_data_dir", str(work / "img"), "--output_dir", str(out_dir), "--output_name", name,
            "--save_model_as", "safetensors", "--caption_extension", ".txt",
            "--resolution", "1024,1024", "--enable_bucket", "--min_bucket_reso", "640", "--max_bucket_reso", "1536",
-           "--network_module", "networks.lora", "--network_dim", "16", "--network_alpha", "8",
+           "--network_module", "networks.lora", "--network_dim", dim, "--network_alpha", alpha,
            "--network_train_unet_only", "--cache_text_encoder_outputs", "--cache_latents",
            "--learning_rate", "1.5e-4", "--lr_scheduler", "cosine", "--lr_warmup_steps", "60",
            "--optimizer_type", "AdamW8bit", "--max_train_steps", str(steps), "--train_batch_size", "1",
@@ -147,9 +165,57 @@ def train(project, slot, progress=None):
     shutil.copy(made, chars.LORA_DIR / made.name)
     shutil.rmtree(work, ignore_errors=True)
     lora = {"name": name, "trigger": trigger, "weight": 0.85, "steps": steps, "trained_on": pics,
-            "made": time.strftime("%Y-%m-%d %H:%M"), "outdated": False, "model": key}
+            "made": time.strftime("%Y-%m-%d %H:%M"), "outdated": False, "model": key, "more": bool(more)}
+    for f in (project / "characters" / str(slot)).glob("lora_test_*.png"):
+        f.unlink(missing_ok=True)  # an earlier test sheet belongs to the old LoRA
     chars.update(project, slot, lora=lora)
+    if more:
+        lora = test_sheet(project, slot, progress=progress)
     return lora
+
+
+def test_sheet(project, slot, progress=None):
+    """Draws the character with its new LoRA in 6 new poses/places and scores how alike each one is.
+    Caller holds storyboard.GPU_LOCK. Saves lora["test"] = [{"path", "score", "diff"}]."""
+    from .storyboard import _ensure_forge, ART_STYLES, is_mono
+    project = Path(project)
+    c = chars.get(project, slot)
+    L = c["lora"]
+    style = pictureai.project_art_style(project)
+    words = ART_STYLES.get(style) or "highly detailed"
+    forge.refresh_loras()
+    model = _ensure_forge(progress, project, style)
+    forge.refresh_loras()
+    test = []
+    seed = 1234 + int(slot)
+    for n, (pose, size, bg) in enumerate(TEST_POSES):
+        stopper.check()
+        if progress:
+            progress(n / len(TEST_POSES), desc=f"Test picture {n + 1}/{len(TEST_POSES)} with the new LoRA")
+        parts = [pose, f"{L['trigger']} {chars.label(c)}"]
+        if (c.get("outfit") or "").strip():
+            parts.append(f"({c['outfit'].strip()}:1.15)")
+        parts += [bg, words, "highly detailed, sharp focus", f"<lora:{L['name']}:{L.get('weight', 0.85)}>"]
+        img, _ = forge.txt2img(", ".join(parts), *size, seed=seed + n, model_title=model, mono=is_mono(style))
+        p = project / "characters" / str(slot) / f"lora_test_{n}.png"
+        img.save(p)
+        test.append({"path": str(p), "score": None, "diff": ""})
+    # how alike: the story AI compares each test picture with the approved pictures
+    forge.free_vram()
+    forge.stop()
+    llm.start()
+    for n, t in enumerate(test):
+        stopper.check()
+        if progress:
+            progress(n / len(test), desc=f"Checking how alike test picture {n + 1}/{len(test)} is")
+        try:
+            t["score"], t["diff"] = chars.likeness(c, t["path"])
+        except Exception as e:  # a check that fails doesn't spoil the LoRA
+            t["diff"] = f"(check failed: {str(e)[:60]})"
+    llm.unload()
+    L = dict(L, test=test)
+    chars.update(project, slot, lora=L)
+    return L
 
 
 def remove(project, slot):

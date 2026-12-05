@@ -41,7 +41,7 @@ def _mask(size, box, grow=0.25):
     return m.filter(ImageFilter.GaussianBlur(4))
 
 
-def fix(img, prompt, face_ref=None, seed=-1, model_title="", denoise=0.38):
+def fix(img, prompt, face_ref=None, seed=-1, model_title="", denoise=0.38, mono=False):
     """Returns (picture with faces redrawn, number of faces fixed)."""
     boxes = detect(img)
     if not boxes:
@@ -51,5 +51,5 @@ def fix(img, prompt, face_ref=None, seed=-1, model_title="", denoise=0.38):
         size = 768 if forge.is_turbo(model_title) else 1024
         img = forge.inpaint(img, _mask(img.size, box), "detailed face, sharp eyes, " + prompt,
                             seed=(seed + i) if seed and seed > 0 else -1, refs=refs, denoise=denoise,
-                            size=(size, size), model_title=model_title)
+                            size=(size, size), model_title=model_title, mono=mono)
     return img, len(boxes)

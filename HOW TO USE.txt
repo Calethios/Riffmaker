@@ -45,9 +45,14 @@ STEPS
 2. Your idea, characters and reference art.
    Write your idea and add reference pictures (backgrounds, mood, style) with "+ Add pictures".
 
-   CHARACTERS (do this first, so characters look the same in every shot):
-   - Fill in the name, "Looks" (face, body, hair) and "Outfit" (stays the same in every
-     shot). 1-3 pictures of the character are optional but help a lot.
+   FIRST pick the ART STYLE and the PICTURE AI (they are now at the top of step 2): the
+   character sheets and LoRAs are made with them.
+
+   CHARACTERS (so characters look the same in every shot):
+   - Fill in the name, "Looks" (face, body, hair, age) and "Outfit". Both are used word for
+     word in every shot, so describe the character exactly as they must always look.
+     (No Looks written? The AI writes them from the character's picture; you see them in
+     step 2 afterwards and can change them.) 1-3 pictures of the character are optional but help a lot.
      "What they do in the video" (e.g. "plays a flying-V guitar") makes them perform.
    - Click "Make character sheet": 18 pictures of that character (poses, angles,
      close-ups, full body), about 5 minutes.
@@ -59,10 +64,17 @@ STEPS
      same face and outfit in every shot. The note under the buttons says if the LoRA is
      ready or out of date (when you change the ticks afterwards: train again).
      "Remove LoRA" deletes it again.
+   - "Train more" (next to the train button, not ticked = normal training): learns longer
+     and in more detail (about 1.5x the time), then draws the character in 6 new poses and
+     places, each with a "looks like" score out of 10, so you can see if it really learned
+     the character. Average below 7? Tick more good pictures (15+) and train again.
+   - If a LoRA was trained for another picture AI than the project now uses, a big warning
+     appears at the top of step 2 with two buttons: "Train them again for this picture AI"
+     or "Switch the picture AI" back to the one the LoRA was made for.
 
    ART STYLE: "From my reference pictures" copies the look of your Style/Mood pictures;
    the other choices (oil painting, 70s album cover, black & white horror film, ...) give
-   every shot that look. Pick it BEFORE making character sheets.
+   every shot that look. Black & white styles always come out black & white.
 
    PICTURE AI: which picture model draws everything (one per video, so faces stay the same).
    "Automatic" (default) picks the best one for the art style:
@@ -89,7 +101,12 @@ STEPS
      Skip the interview completely if you want: the storyboard then uses only your idea.
    - "AI checks every picture..." (ticked): after drawing, the AI looks at every preview
      (wrong hands, missing guitar, wrong number of people, text in the picture, ...) and
-     redraws the bad ones once. Adds about 10 s per shot.
+     redraws the bad ones once. Adds about 10 s per shot. It also compares every character
+     with their character sheet: the caption shows "👤 Name 8/10" (how much they look like
+     themselves). Below 6 = redrawn. A new version that turns out worse is thrown away:
+     the better one is kept.
+   - "Keep trying until the characters clearly look like themselves": up to 3 versions per
+     shot, the most alike one is kept (slower).
    Click "Write storyboard". The panel shows each part as it is written and drawn.
    Repeated parts of the song (chorus 2, chorus 3) echo the look of the first one.
 
@@ -100,8 +117,10 @@ STEPS
      "Try another version".
    - Shots with a warning sign were flagged by the AI check (the caption says what is wrong).
      "AI check these pictures" checks the part you are looking at again.
-   - REDRAW SEVERAL AT ONCE: open "Redraw several shots at once", tick the shots
-     ("Tick the flagged shots" ticks all warnings), then "New versions of the ticked shots".
+   - REDRAW SEVERAL AT ONCE: set "Clicking a picture..." to "Ticks it for redrawing", then
+     click the pictures you want new versions of (they get a ✅), then "New versions of the
+     ticked shots". ("Tick the flagged shots" ticks all warnings.) "Picture size: Big" shows
+     bigger pictures, 3 per row.
    - "Rewrite part" redoes a whole part with your notes.
    - Art style / Picture AI at the top of step 3: pick another one and click
      "Apply art style / picture AI" to redraw all previews (same story).
@@ -141,6 +160,15 @@ PAUSE (step 4): "Pause (safe to shut down)" finishes the current small piece, sa
    NEXT TIME: open the project (step 1, "Open"). Step 4 shows "This video was paused on ..."
    with your settings back as they were: click "Continue". Everything finished before the
    pause is reused; it goes on where it stopped.
+
+OVERNIGHT GUARD (always on, nothing to set): during long jobs Riffmaker checks that work
+   keeps moving. If nothing moves for 20 minutes, it restarts the stuck part; if Riffmaker
+   itself freezes or crashes, a small helper restarts it and it continues the job (at most
+   3 times in a row; after an hour of good running it gets 3 new tries). A shot that gets
+   stuck twice is skipped so the rest still gets done. If the graphics card gets very hot
+   (90 °C) or the disk is almost full, the job waits instead and goes on when it's OK.
+   Your own Forge and Ollama are never touched. In the morning a report at the top of the
+   page tells you what happened; click "OK, got it" to hide it.
 
 STOP: the red "Stop" buttons (steps 2, 3 and 4) stop whatever is being made, within
    a few seconds. Everything finished before the stop is kept. Closing the black window

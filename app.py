@@ -24,7 +24,7 @@ from riffmaker import lyrics as lyr  # noqa: E402
 from riffmaker import motion  # noqa: E402
 from riffmaker import characters as chars  # noqa: E402
 from riffmaker import cleanup, forge, stopper  # noqa: E402
-from riffmaker import facefix, fx, interview, jobstatus, lora, pictureai, videoplan  # noqa: E402
+from riffmaker import facefix, fx, interview, jobstatus, lora, pictureai, videoplan, watchdog  # noqa: E402
 from riffmaker import components, updater  # noqa: E402
 import functools  # noqa: E402
 
@@ -94,28 +94,61 @@ def _song_outputs(proj):
 
 
 def stoppable(fn):
-    """Long jobs: the Stop button ends them (what was finished before the stop is kept)."""
+    """Long jobs: the Stop button ends them (what was finished before the stop is kept). The overnight guard
+    (riffmaker/watchdog.py) watches them: a stuck or failed part is started again (at most 3 times in a row)."""
     @functools.wraps(fn)
     def run(*args, **kwargs):
         stopper.reset()
-        try:
-            out = fn(*args, **kwargs)
-            jobstatus.end("done")
-            return out
-        except stopper.Stopped as e:
-            if e.why == "pause":
-                jobstatus.end("paused", "Paused: safe to shut down the PC.")
-                raise gr.Error("⏸ Paused. It's safe to shut down the PC now. Later: open this project and click "
-                               "▶ Continue.")
-            jobstatus.end("stopped", "Stopped. Everything finished before the stop is kept.")
-            raise gr.Error("Stopped. Everything that was finished before the stop is kept.")
-        except gr.Error:
-            jobstatus.end("failed")
-            raise
-        except Exception as e:
-            jobstatus.end("failed", str(e)[:200])
-            raise
+        proj = args[0] if args and isinstance(args[0], str) else None
+        watchdog.job_started(fn.__name__, proj)
+        call = lambda: fn(*args, **kwargs)  # noqa: E731
+        t0 = time.time()
+        while True:
+            try:
+                out = call()
+                jobstatus.end("done")
+                watchdog.job_ended("done")
+                return out
+            except stopper.Stopped as e:
+                if e.why == "watchdog":
+                    if watchdog.retry("The job was stuck"):
+                        call = watchdog.resume_fn() or call
+                        continue
+                    jobstatus.end("failed", "The job kept getting stuck: the guard stopped it.")
+                    watchdog.job_ended("gave up")
+                    raise gr.Error("The job kept getting stuck, so the overnight guard stopped it. Everything "
+                                   "finished before is kept (see the report at the top of the page).")
+                if e.why == "pause":
+                    jobstatus.end("paused", "Paused: safe to shut down the PC.")
+                    watchdog.job_ended("paused")
+                    raise gr.Error("⏸ Paused. It's safe to shut down the PC now. Later: open this project and "
+                                   "click ▶ Continue.")
+                jobstatus.end("stopped", "Stopped. Everything finished before the stop is kept.")
+                watchdog.job_ended("stopped")
+                raise gr.Error("Stopped. Everything that was finished before the stop is kept.")
+            except gr.Error as e:
+                jobstatus.end("failed")
+                watchdog.job_ended("failed", str(e))
+                raise
+            except Exception as e:
+                # an unexpected error after the job got going (e.g. the picture AI crashed): try again
+                if time.time() - t0 > 120 and watchdog.retry(f"An error stopped the job ({str(e)[:120]})"):
+                    call = watchdog.resume_fn() or call
+                    continue
+                jobstatus.end("failed", str(e)[:200])
+                watchdog.job_ended("failed", str(e))
+                raise
     return run
+
+
+def night_report_view():
+    show, md = watchdog.report_md()
+    return gr.update(visible=show), md
+
+
+def night_report_ok():
+    watchdog.report_seen()
+    return gr.update(visible=False)
 
 
 def stop_all():
@@ -206,7 +239,8 @@ def open_project(name):
     plan = interview.load(proj) or {}
     idea = sb["idea"] if sb else plan.get("idea", "")
     return (summary, plot, rows, str(proj), *_storyboard_outputs(proj), *_lyrics_outputs(proj), idea,
-            *_char_fields(proj, sb), *_interview_outputs(proj), *_settings_outputs(proj), *_picai_outputs(proj))
+            *_char_fields(proj, sb), *_interview_outputs(proj), *_settings_outputs(proj), *_picai_outputs(proj),
+            *_mismatch_outputs(proj))
 
 
 # ---- picture AI (which Stable Diffusion model draws the pictures) ----
@@ -219,12 +253,91 @@ def _picai_outputs(proj):
     return gr.update(value=style), dd, md, dd, md
 
 
+def _mismatched(proj):
+    """Characters whose LoRA was trained for another picture AI than the project draws with now:
+    [(slot, name, lora model key)]."""
+    if not proj:
+        return []
+    now = pictureai.for_project(proj)
+    out = []
+    for slot in range(1, N_CHARS + 1):
+        c = chars.get(proj, slot)
+        L = c.get("lora")
+        if L and chars.lora_ready(L) and L.get("model", pictureai.DEFAULT) != now:
+            out.append((slot, c.get("name") or f"Character {slot}", L.get("model", pictureai.DEFAULT)))
+    return out
+
+
+def _mismatch_outputs(proj):
+    """The loud warning in step 2 (row, text, switch button) when a LoRA doesn't fit the picture AI."""
+    bad = _mismatched(proj)
+    if not bad:
+        return gr.update(visible=False), "", gr.update(visible=False)
+    now = pictureai.label(pictureai.for_project(proj))
+    who = "; ".join(f"**{name}** was trained for **{pictureai.label(m)}**" for _, name, m in bad)
+    models = {m for _, _, m in bad}
+    mins = sum(lora.estimate(len([p for p in chars.get(proj, s).get("approved", []) if Path(p).exists()]),
+                             bool((chars.get(proj, s).get("lora") or {}).get("more")))
+               for s, _, _ in bad)
+    md = (f"### ⚠ The character LoRA doesn't fit the picture AI\n{who}, but this project now draws with "
+          f"**{now}**. A LoRA only works properly with the picture AI it was trained on: with another one the "
+          f"character looks different from shot to shot.\n\n**Fix it:** train again for {now} (about "
+          f"{jobstatus.fmt(mins)}), or switch the picture AI back"
+          + (" (the art style then looks a bit different)." if len(models) == 1 else "."))
+    sw = (gr.update(visible=True, value=f"Switch the picture AI to {pictureai.label(models.pop())}")
+          if len(models) == 1 else gr.update(visible=False))
+    return gr.update(visible=True), md, sw
+
+
+def _all_lora_md(proj):
+    return [_lora_md(proj, k + 1) for k in range(N_CHARS)]
+
+
 def picai_changed(proj, choice, art_style):
     """Step 2: art style or picture AI changed: remember it and explain the model it means."""
     pictureai.remember(proj, choice=choice, art_style=art_style)
     if proj:
         pictureai.for_project(proj, art_style)
-    return pictureai.explain(choice, art_style)
+    return (pictureai.explain(choice, art_style), *_mismatch_outputs(proj), *_all_lora_md(proj))
+
+
+def switch_to_lora_model(proj):
+    """The mismatch warning's 'Switch' button: draw with the picture AI the LoRAs were trained for."""
+    bad = _mismatched(proj)
+    models = {m for _, _, m in bad}
+    if len(models) != 1:
+        raise gr.Error("Nothing to switch.")
+    choice = pictureai.label(models.pop())
+    pictureai.remember(proj, choice=choice)
+    style = pictureai.project_art_style(proj) or sbm.FROM_REFS
+    md = pictureai.explain(choice, style)
+    if sbm.load(proj):
+        md += ("\n\n*The storyboard pictures were drawn with the other picture AI: in step 3 click **Apply art "
+               "style / picture AI** to redraw them.*")
+    dd = gr.update(choices=pictureai.choices(), value=choice)
+    return (dd, md, dd, md, *_mismatch_outputs(proj), *_all_lora_md(proj))
+
+
+@stoppable
+def retrain_mismatched(proj, progress=gr.Progress()):
+    """The mismatch warning's 'Train again' button: retrains every LoRA that doesn't fit the picture AI."""
+    bad = _mismatched(proj)
+    if not bad:
+        raise gr.Error("All LoRAs fit the picture AI already.")
+    if not lora.available():
+        raise gr.Error("The LoRA trainer isn't installed (tools/lora-trainer).")
+    stages = []
+    for slot, name, _ in bad:
+        n = len([p for p in chars.get(proj, slot).get("approved", []) if Path(p).exists()])
+        stages.append((f"Training the LoRA of {name}",
+                       lora.estimate(n, bool((chars.get(proj, slot).get("lora") or {}).get("more")))))
+    tr = jobstatus.track(progress, "Training the LoRAs again", stages)
+    watchdog.set_resume({"kind": "retrain", "project": str(proj)})
+    for (slot, name, _), st in zip(bad, stages):
+        tr.stage(st[0])
+        with sbm.GPU_LOCK:
+            lora.train(proj, slot, progress=tr, more=bool((chars.get(proj, slot).get("lora") or {}).get("more")))
+    return (*_mismatch_outputs(proj), *_all_lora_md(proj))
 
 
 def picai3_changed(choice, art_style):
@@ -541,11 +654,11 @@ def _lora_md(proj, slot):
         if L.get("outdated"):
             msg += " ⚠ You ticked other pictures since then: train again to include them."
         now = pictureai.for_project(proj)
+        msg += f" Trained for **{pictureai.label(L.get('model', pictureai.DEFAULT))}**."
         if L.get("model", pictureai.DEFAULT) != now:
-            msg += (f" ⚠ It was trained for **{pictureai.label(L.get('model', pictureai.DEFAULT))}**, but this "
-                    f"project now draws with **{pictureai.label(now)}**: it still helps, but train again for "
-                    f"the best likeness.")
-        return msg
+            msg += (f"\n\n### ⚠ This LoRA doesn't fit: the project now draws with {pictureai.label(now)}. "
+                    f"Train again (or switch the picture AI back, see the warning at the top of step 2).")
+        return msg + _test_pics_md(c)
     if not lora.available():
         return f"✔ {n} pictures ticked. (The LoRA trainer isn't installed.)"
     if n >= lora.MIN_PICTURES:
@@ -566,7 +679,7 @@ def set_ticks(data):
 
 
 @stoppable
-def train_char_lora(proj, k, progress=gr.Progress()):
+def train_char_lora(proj, k, more=False, progress=gr.Progress()):
     if not proj:
         raise gr.Error("Analyze a song first (step 1).")
     if not lora.available():
@@ -580,10 +693,33 @@ def train_char_lora(proj, k, progress=gr.Progress()):
     if err:
         raise gr.Error(err)
     tr = jobstatus.track(progress, f"Training the LoRA of {c.get('name') or 'character ' + str(slot)}",
-                         [("Training the character LoRA", lora.estimate(n))])
+                         [("Training the character LoRA", lora.estimate(n, bool(more)))])
+    watchdog.set_resume({"kind": "lora", "project": str(proj), "slot": slot, "more": bool(more)})
     with sbm.GPU_LOCK:
-        lora.train(proj, slot, progress=tr)
-    return _lora_md(proj, slot)
+        lora.train(proj, slot, progress=tr, more=bool(more))
+    return (_lora_md(proj, slot), *_mismatch_outputs(proj))
+
+
+def _test_pics_md(c):
+    """The 'Train more' test pictures with their 'looks like' score, as small pictures under the LoRA note."""
+    test = [t for t in ((c.get("lora") or {}).get("test") or []) if Path(t["path"]).exists()]
+    if not test:
+        return ""
+    name = c.get("name") or "the character"
+    cells = []
+    for t in test:
+        sc = t.get("score")
+        tag = f"👤 {sc}/10" if sc is not None else "👤 ?"
+        tip = (t.get("diff") or "").replace('"', "'")
+        cells.append(f'<figure style="display:inline-block;margin:4px;text-align:center">'
+                     f'<img src="{_file_url(t["path"])}" style="height:150px;border-radius:6px" title="{tip}">'
+                     f'<figcaption style="font-size:12px">{tag}</figcaption></figure>')
+    scores = [t["score"] for t in test if t.get("score") is not None]
+    avg = (f" Average: **{sum(scores) / len(scores):.1f}/10**" + (" — it learned the character well." if
+           sum(scores) / len(scores) >= 7 else " — not great yet: tick more good pictures (15+) and train again.")
+           if scores else "")
+    return (f"\n\n**Test pictures** (new poses and places; how much each looks like {name}):{avg}\n\n"
+            + "".join(cells))
 
 
 def remove_char_lora(proj, k):
@@ -619,8 +755,8 @@ def _need_llm():
 
 
 @stoppable
-def write_storyboard(proj, idea, pace, art_style, use_plan, ai_check, bg_files, bg_notes, mood_files, mood_notes,
-                     style_files, style_notes, *char_inputs, progress=gr.Progress()):
+def write_storyboard(proj, idea, pace, art_style, use_plan, ai_check, best_of, bg_files, bg_notes, mood_files,
+                     mood_notes, style_files, style_notes, *char_inputs, progress=gr.Progress()):
     if not proj:
         raise gr.Error("Analyze a song first (step 1).")
     data = interview.load(proj) or {}
@@ -651,19 +787,104 @@ def write_storyboard(proj, idea, pace, art_style, use_plan, ai_check, bg_files, 
                        "check", n_shots))
     tr = jobstatus.track(progress, "Writing the storyboard", stages)
     refs = sbm.describe_refs(proj, refs, progress=tr)
+    for c in refs["characters"]:
+        # strict descriptions: no Looks written -> the AI's description of their picture becomes the fixed one
+        if not (c.get("notes") or "").strip() and c.get("descriptions"):
+            c["notes"] = ", ".join(x.strip() for x in c["descriptions"][0].split(",")[:12])
+            chars.update(proj, c.get("slot", 1), looks=c["notes"])
+            note += f"{c['name']} had no Looks text, so the AI wrote one from their picture (see step 2). "
     idea_text = (idea or "").strip() or (plan or {}).get("story", "")
     sb = sbm.write_storyboard(proj, a, idea_text, refs, pace=pace, lyric_lines=lyr.load(proj), progress=tr,
                               art_style=art_style or sbm.FROM_REFS,
                               outline=interview.to_outline(plan) if plan else None, on_stage=tr.stage)
+    watchdog.set_resume({"kind": "previews", "project": str(proj), "ai_check": bool(ai_check),
+                         "best_of": bool(best_of)},
+                        lambda: _continue_storyboard(str(proj), ai_check, best_of, tr, note))
     tr.stage("Drawing the preview pictures")
     sbm.make_previews(proj, sb, progress=tr)
     took = f"{len(sb['shots'])} shots written and drawn" + (" from your story plan." if plan else ".")
     if ai_check:
         tr.stage("AI checks every picture")
-        n, redrawn, bad = sbm.check_and_fix(proj, sb, progress=tr)
+        n, redrawn, bad = sbm.check_and_fix(proj, sb, progress=tr, best_of=best_of)
         took += (f" The AI checked {n} pictures and redrew {redrawn}."
                  + (f" ⚠ {len(bad)} still look off (marked ⚠): look at them first." if bad else ""))
     return (*_storyboard_outputs(proj, status=note + took),)
+
+
+def _continue_storyboard(proj, ai_check, best_of, tr=None, note=""):
+    """Continue a storyboard job (after the guard restarted it): draw the missing previews, check the
+    pictures that weren't checked yet."""
+    proj = Path(proj)
+    sb = sbm.load(proj)
+    n = sum(1 for s in sb["shots"] if not s.get("preview"))
+    if tr is None:
+        stages = [("Drawing the preview pictures", jobstatus.speed("forge_start") + n * jobstatus.speed("preview"),
+                   "preview", n)]
+        if ai_check:
+            stages.append(("AI checks every picture", len(sb["shots"]) * jobstatus.speed("check"), "check",
+                           len(sb["shots"])))
+        tr = jobstatus.track(None, "Continuing the storyboard", stages)
+    tr.stage("Drawing the preview pictures")
+    sbm.make_previews(proj, sb, progress=tr)
+    took = f"{len(sb['shots'])} shots written and drawn."
+    if ai_check:
+        tr.stage("AI checks every picture")
+        n, redrawn, bad = sbm.check_and_fix(proj, sb, progress=tr, best_of=best_of, only_new=True)
+        took += (f" The AI checked {n} pictures and redrew {redrawn}."
+                 + (f" ⚠ {len(bad)} still look off (marked ⚠): look at them first." if bad else ""))
+    return (*_storyboard_outputs(proj, status=(note or "") + took),)
+
+
+def _continue_check(proj, best_of, tr=None, view=None):
+    sb = sbm.load(proj)
+    if tr is None:
+        tr = jobstatus.track(None, "Continuing the AI picture check",
+                             [("AI checks every picture", len(sb["shots"]) * jobstatus.speed("check"))])
+    n, redrawn, bad = sbm.check_and_fix(proj, sb, progress=tr, best_of=bool(best_of), only_new=True)
+    return _storyboard_outputs(proj, status=f"Checked {n} more pictures, redrew {redrawn}."
+                               + (f" ⚠ {len(bad)} still look off (marked ⚠)." if bad else ""), view=view)
+
+
+def resume_after_restart(spec):
+    """Riffmaker was restarted by the overnight guard: continue the job that was running (in the background;
+    the status panel shows it, the results are saved in the project)."""
+    kind, proj = spec.get("kind"), spec.get("project")
+    if not proj or not Path(proj).exists():
+        return
+
+    def job(proj):
+        if kind == "previews":
+            return _continue_storyboard(proj, spec.get("ai_check"), spec.get("best_of"))
+        if kind == "check":
+            return _continue_check(proj, spec.get("best_of"))
+        if kind == "video":
+            d = _load_settings(proj)
+            v = [d.get(k) for k in SETTING_KEYS]
+            (source, outputs, quality, grade, effects, grain, short_len, short_start, lyric_style, lyric_mode,
+             lyric_which, title_where, title, subtitle, motion_mode, motion_speed, motion_limit, ready_by, film,
+             atmosphere, facefix_on) = v
+            return _make_video(proj, source, None, outputs, quality, spec.get("pace") or 1.0, effects, grain, grade,
+                               short_len, short_start, lyric_style, lyric_mode, motion_mode, lyric_which, title,
+                               subtitle, title_where, motion_speed, motion_limit, ready_by, film, atmosphere,
+                               facefix_on, None)
+        if kind == "lora":
+            slot = int(spec["slot"])
+            n = len([p for p in chars.get(proj, slot).get("approved", []) if Path(p).exists()])
+            tr = jobstatus.track(None, "Training the character LoRA (continued)",
+                                 [("Training the character LoRA", lora.estimate(n, spec.get("more")))])
+            with sbm.GPU_LOCK:
+                return lora.train(proj, slot, progress=tr, more=bool(spec.get("more")))
+        if kind == "retrain":
+            return retrain_mismatched.__wrapped__(proj, progress=None)
+    def continued(p):
+        watchdog.set_resume(spec)  # (job_started clears it) a second restart continues the same way
+        return job(p)
+    continued.__name__ = f"continue_{kind}"
+    watchdog.resuming()
+    try:
+        stoppable(continued)(proj)
+    except Exception:
+        pass  # the morning report says what happened
 
 
 # ---- story interview ----
@@ -808,15 +1029,17 @@ def _shot_label(s):
     return f"#{s['id'] + 1}"
 
 
-def _gallery(sb, ids=None):
+def _gallery(sb, ids=None, ticked=None):
     items = []
     for s in sb["shots"]:
         if ids is not None and s["id"] not in ids:
             continue
+        tick = "✅ " if ticked and s["id"] in ticked else ""
         moving = "🎬 " if s.get("clip") else ""
         chk = s.get("check") or {}
         warn = f"⚠ {chk.get('problems', '')[:80]} · " if chk and chk.get("score", 10) < CHECK_OK else ""
-        cap = (f"{moving}{warn}#{s['id'] + 1}  {_fmt(s['start'])}  ·  part {s['section'] + 1} {s['energy']}  ·  "
+        like = "".join(f"👤 {name} {sc}/10 · " for name, (sc, _) in (s.get("likeness") or {}).items())
+        cap = (f"{tick}{moving}{warn}{like}#{s['id'] + 1}  {_fmt(s['start'])}  ·  part {s['section'] + 1} {s['energy']}  ·  "
                f"{s.get('description', '')}")
         items.append((s.get("preview") or str(NOT_DRAWN), cap))
     return items
@@ -936,7 +1159,7 @@ def redraw_ticked(proj, ticks, view, progress=gr.Progress()):
 
 
 @stoppable
-def check_all(proj, view, progress=gr.Progress()):
+def check_all(proj, view, best_of=False, progress=gr.Progress()):
     sb = sbm.load(proj) if proj else None
     if not sb:
         raise gr.Error("Write a storyboard first.")
@@ -946,7 +1169,9 @@ def check_all(proj, view, progress=gr.Progress()):
     tr = jobstatus.track(progress, "AI picture check", [("AI checks every picture", n * jobstatus.speed("check")
                                                          + n * 0.2 * (jobstatus.speed("preview") + jobstatus.speed("check")),
                                                          "check", n)])
-    n, redrawn, bad = sbm.check_and_fix(proj, sb, ids=ids, progress=tr)
+    watchdog.set_resume({"kind": "check", "project": str(proj), "best_of": bool(best_of)},
+                        lambda: _continue_check(proj, best_of, tr, view))
+    n, redrawn, bad = sbm.check_and_fix(proj, sb, ids=ids, progress=tr, best_of=bool(best_of))
     return _storyboard_outputs(proj, status=f"Checked {n} pictures, redrew {redrawn}."
                                + (f" ⚠ {len(bad)} still look off (marked ⚠)." if bad else " All look fine now."),
                                view=view)
@@ -962,8 +1187,31 @@ def draw_missing(proj, view, progress=gr.Progress()):
         return _storyboard_outputs(proj, status="All previews are already drawn.", view=view)
     tr = jobstatus.track(progress, "Drawing previews", [("Drawing the preview pictures", jobstatus.speed("forge_start")
                                                          + n * jobstatus.speed("preview"), "preview", n)])
+    watchdog.set_resume({"kind": "previews", "project": str(proj), "ai_check": False, "best_of": False})
     sbm.make_previews(proj, sb, progress=tr)
     return _storyboard_outputs(proj, status=f"{n} missing previews drawn.", view=view)
+
+
+CLICK_OPENS = "Opens it to edit"
+CLICK_TICKS = "Ticks it for redrawing"
+
+
+def gallery_click(proj, ids, mode, ticks, evt: gr.SelectData):
+    """Clicking a picture in the storyboard: open it for editing, or (tick mode) tick/untick it."""
+    if mode != CLICK_TICKS:
+        return (*select_shot(proj, ids, evt), gr.update(), gr.update())
+    sb = sbm.load(proj)
+    sid = ids[evt.index] if ids else evt.index
+    lab = _shot_label(sb["shots"][sid])
+    ticks = list(ticks or [])
+    ticks = [t for t in ticks if t != lab] if lab in ticks else ticks + [lab]
+    skip = (gr.update(),) * 9
+    return (*skip, gr.update(value=ticks), _gallery(sb, set(ids) if ids else None, _ticked_ids(ticks)))
+
+
+def show_ticks(proj, ids, ticks):
+    sb = sbm.load(proj) if proj else None
+    return _gallery(sb, set(ids) if ids else None, _ticked_ids(ticks)) if sb else gr.update()
 
 
 def select_shot(proj, ids, evt: gr.SelectData):
@@ -1265,6 +1513,7 @@ def make_video(proj, source, own_images, outputs, quality, pace, effects, grain,
               atmosphere, facefix_on]
     if proj:
         _save_settings(proj, values)  # remembered for next time (and for ▶ Continue)
+        watchdog.set_resume({"kind": "video", "project": str(proj), "pace": pace})
     try:
         out = _make_video(proj, source, own_images, outputs, quality, pace, effects, grain, grade, short_len,
                           short_start, lyric_style, lyric_mode, motion_mode, lyric_which, title, subtitle,
@@ -1446,6 +1695,9 @@ def panel_html():
 
 with gr.Blocks(title="Riffmaker") as demo:
     gr.Markdown("# 🤘 Riffmaker\nMusic videos cut to your riffs.")
+    with gr.Group(visible=False) as report_box:
+        report_md = gr.Markdown()
+        report_ok = gr.Button("OK, got it", size="sm")
     project = gr.Textbox(visible=False)
     with gr.Accordion("🔄 Updates and parts", open=False):
         upd_md = gr.Markdown("Checking for updates...")
@@ -1583,6 +1835,24 @@ with gr.Blocks(title="Riffmaker") as demo:
         idea = gr.Textbox(label="Idea for the video", lines=4,
                           placeholder="e.g. A lone knight crosses a dying land to face the giant that ate the sun. "
                                       "Calm and mournful in the quiet parts; at the heavy riffs, the giant awakens…")
+        gr.Markdown("**First pick the art style and the picture AI:** the character sheets and LoRAs are made "
+                    "with them, so the characters look right in the video.")
+        with gr.Row():
+            art_style = gr.Dropdown(list(sbm.ART_STYLES), value=sbm.FROM_REFS, label="1 · Art style",
+                                    info="'From my reference pictures' copies the look of your Style/Mood pictures. "
+                                         "Any other choice gives every shot that art style instead "
+                                         "(characters still follow their pictures).")
+            pic_ai = gr.Dropdown(pictureai.choices(), value=pictureai.AUTO, label="2 · Picture AI",
+                                 info="Which picture model draws everything. Automatic picks the best one for the "
+                                      "art style. One model per video, so faces stay the same.")
+            pace = gr.Slider(0.5, 2.0, value=1.0, step=0.1, label="Editing pace",
+                             info="Lower = fewer, longer shots. Higher = more shots, faster cuts.")
+        pic_ai_md = gr.Markdown(pictureai.explain(pictureai.AUTO, sbm.FROM_REFS))
+        with gr.Row(visible=False) as mismatch_row:
+            mismatch_md = gr.Markdown()
+            with gr.Column(scale=0, min_width=260):
+                retrain_btn = gr.Button("🧠 Train them again for this picture AI", variant="primary", size="sm")
+                switch_btn = gr.Button("Switch to the LoRA's picture AI", size="sm")
         with gr.Tabs():
             char_inputs = []
             char_parts = []
@@ -1626,10 +1896,15 @@ with gr.Blocks(title="Riffmaker") as demo:
                         sheet_btn = gr.Button(f"🎨 Make character sheet ({len(chars.POSES)} pictures, ~5 min)",
                                               size="sm", variant="secondary")
                         train_btn = gr.Button("🧠 Train character LoRA", size="sm")
+                        more_cb = gr.Checkbox(label="Train more (~1.5x slower, + 6 test pictures)", value=False,
+                                              scale=0, min_width=300,
+                                              info="Learns longer and in more detail, then draws the character "
+                                                   "in 6 new poses, each with a 'looks like' score.")
                         unlora_btn = gr.Button("Remove LoRA", size="sm")
                     lora_md = gr.Markdown()
                     slot = gr.Number(k, visible=False)
-                    char_parts.append((slot, n, d, o, p, f, grid, sheet_btn, train_btn, unlora_btn, lora_md))
+                    char_parts.append((slot, n, d, o, p, f, grid, sheet_btn, train_btn, more_cb, unlora_btn,
+                                       lora_md))
             with gr.Tab("Backgrounds"):
                 bg_files = pic_strip("Places / landscapes / buildings")
                 bg_notes = gr.Textbox(label="Notes (optional)", placeholder="e.g. ruined cathedral, endless swamp")
@@ -1640,17 +1915,6 @@ with gr.Blocks(title="Riffmaker") as demo:
                 style_files = pic_strip("Art style examples")
                 style_notes = gr.Textbox(label="Notes (optional)",
                                          placeholder="e.g. dark oil painting, 70s fantasy album cover, grainy film photo")
-        with gr.Row():
-            art_style = gr.Dropdown(list(sbm.ART_STYLES), value=sbm.FROM_REFS, label="Art style",
-                                    info="'From my reference pictures' copies the look of your Style/Mood pictures. "
-                                         "Any other choice gives every shot that art style instead "
-                                         "(characters still follow their pictures). Pick it before the sheets.")
-            pic_ai = gr.Dropdown(pictureai.choices(), value=pictureai.AUTO, label="Picture AI",
-                                 info="Which picture model draws everything. Automatic picks the best one for the "
-                                      "art style. One model per video, so faces stay the same.")
-            pace = gr.Slider(0.5, 2.0, value=1.0, step=0.1, label="Editing pace",
-                             info="Lower = fewer, longer shots. Higher = more shots, faster cuts.")
-        pic_ai_md = gr.Markdown(pictureai.explain(pictureai.AUTO, sbm.FROM_REFS))
 
         with gr.Accordion("💬 Story interview — the AI asks you about your song first (recommended)", open=True):
             gr.Markdown("The AI has listened to the song map, read the lyrics and looked at your pictures. It asks "
@@ -1681,6 +1945,8 @@ with gr.Blocks(title="Riffmaker") as demo:
         with gr.Row():
             ai_check = gr.Checkbox(label="AI checks every picture and redraws the bad ones (+~10 s per shot)",
                                    value=True)
+            best_of = gr.Checkbox(label="Keep trying until the characters clearly look like themselves "
+                                        "(up to 3 versions per shot, the most alike is kept; slower)", value=False)
         with gr.Row():
             write_btn = gr.Button("Write storyboard", variant="primary", size="lg", scale=5)
             stop2 = gr.Button("⏹ Stop", variant="stop", size="lg", scale=1)
@@ -1710,10 +1976,16 @@ with gr.Blocks(title="Riffmaker") as demo:
             check_btn = gr.Button("🔍 AI check these pictures", scale=1)
             missing_btn = gr.Button("Draw missing previews", scale=1)
         part_card = gr.Markdown()
-        gallery = gr.Gallery(label="Shots (click one to edit it; ⚠ = the AI check found a problem)", columns=5,
+        with gr.Row():
+            click_mode = gr.Radio([CLICK_OPENS, CLICK_TICKS], value=CLICK_OPENS, label="Clicking a picture…",
+                                  info="Ticks it: click the shots you want new versions of (✅), then click "
+                                       "🔁 New versions of the ticked shots below.", scale=3)
+            thumb_size = gr.Radio(["Small", "Big"], value="Small", label="Picture size", scale=1)
+        gallery = gr.Gallery(label="Shots (⚠ = the AI check found a problem · 👤 = how much a character looks "
+                                   "like themselves, out of 10 · ✅ = ticked)", columns=5,
                              height="auto", object_fit="cover", elem_id="storyboard", allow_preview=False)
         gal_ids = gr.State([])
-        with gr.Accordion("🔁 Redraw several shots at once", open=False):
+        with gr.Accordion("🔁 Redraw several shots at once", open=False) as redraw_acc:
             ticks = gr.CheckboxGroup([], label="Tick the shots to redraw (numbers as in the captions)")
             with gr.Row():
                 tick_flag_btn = gr.Button("Tick the ⚠ flagged shots")
@@ -1849,6 +2121,8 @@ with gr.Blocks(title="Riffmaker") as demo:
     timer.tick(panel_html, None, panel, show_progress="hidden", concurrency_limit=None, queue=False)
 
     long_events = []
+    mismatch_outs = [mismatch_row, mismatch_md, switch_btn]
+    lora_mds = [cp[-1] for cp in char_parts]
     sb_outs = [gallery, outline_md, sec_dd, sb_status, restyle_dd, gal_ids, part_view, ticks, part_card]
     shot_fields = [project, shot_id, shot_desc, shot_prompt, shot_motion, motion_choice, gal_ids]
     ly_outs = [lyrics_table, tap, lyrics_status]
@@ -1860,16 +2134,17 @@ with gr.Blocks(title="Riffmaker") as demo:
     analyze_btn.click(analyze_song, [song, bpb, feel],
                       [summary, plot, sections, project, *sb_outs, *ly_outs, projects_dd])
     char_restore = []
-    for (slot, n, d, o, p, f, grid, sheet_btn, train_btn, unlora_btn, lora_md) in char_parts:
+    for (slot, n, d, o, p, f, grid, sheet_btn, train_btn, more_cb, unlora_btn, lora_md) in char_parts:
         char_restore += [n, d, o, p, f, grid, lora_md]
         long_events.append(sheet_btn.click(make_char_sheet, [project, slot, art_style, n, d, o, p, f],
                                            [grid, lora_md]))
-        long_events.append(train_btn.click(train_char_lora, [project, slot], [lora_md]))
+        long_events.append(train_btn.click(train_char_lora, [project, slot, more_cb], [lora_md, *mismatch_outs]))
         unlora_btn.click(remove_char_lora, [project, slot], [lora_md])
         grid.click(lambda pr, k: _lora_md(pr, int(k) + 1), [project, slot], [lora_md])
     open_btn.click(open_project, [projects_dd],
                    [summary, plot, sections, project, *sb_outs, *ly_outs, idea, *char_restore, *iv_outs,
-                    *settings_comps, cont_row, cont_md, art_style, pic_ai, pic_ai_md, pic_ai3, pic_ai3_md])
+                    *settings_comps, cont_row, cont_md, art_style, pic_ai, pic_ai_md, pic_ai3, pic_ai3_md,
+                    *mismatch_outs])
     load_lyrics_btn.click(load_lyrics, [project, lyrics_file, lyrics_text], ly_outs)
     long_events.append(sync_btn.click(sync_lyrics, [project, lyrics_file, lyrics_text, lyrics_lang], ly_outs))
     tap.click(reload_lyrics, [project], ly_outs)
@@ -1884,21 +2159,29 @@ with gr.Blocks(title="Riffmaker") as demo:
     iv_clear.click(plan_clear, [project], iv_outs)
     plan_save_btn.click(plan_save, [project, plan_title, plan_story, plan_avoid, plan_table], iv_outs)
     long_events.append(write_btn.click(
-        write_storyboard, [project, idea, pace, art_style, use_plan, ai_check, *ref_inputs, *char_inputs], sb_outs))
+        write_storyboard, [project, idea, pace, art_style, use_plan, ai_check, best_of, *ref_inputs, *char_inputs],
+        sb_outs))
     long_events.append(restyle_btn.click(apply_art_style, [project, restyle_dd, pic_ai3], sb_outs))
     for comp in (art_style, pic_ai):
-        comp.input(picai_changed, [project, pic_ai, art_style], [pic_ai_md])
+        comp.input(picai_changed, [project, pic_ai, art_style], [pic_ai_md, *mismatch_outs, *lora_mds])
+    switch_btn.click(switch_to_lora_model, [project],
+                     [pic_ai, pic_ai_md, pic_ai3, pic_ai3_md, *mismatch_outs, *lora_mds])
+    long_events.append(retrain_btn.click(retrain_mismatched, [project], [*mismatch_outs, *lora_mds]))
     for comp in (restyle_dd, pic_ai3):
         comp.input(picai3_changed, [pic_ai3, restyle_dd], [pic_ai3_md])
     long_events.append(compare_btn.click(compare_models, shot_fields, [compare_gal]))
     part_view.input(view_part, [project, part_view], sb_outs)
     part_ok_btn.click(part_ok, [project, part_view], sb_outs)
-    long_events.append(check_btn.click(check_all, [project, part_view], sb_outs))
+    long_events.append(check_btn.click(check_all, [project, part_view, best_of], sb_outs))
     long_events.append(missing_btn.click(draw_missing, [project, part_view], sb_outs))
-    tick_flag_btn.click(tick_flagged, [project, gal_ids], ticks)
+    tick_flag_btn.click(tick_flagged, [project, gal_ids], ticks).then(show_ticks, [project, gal_ids, ticks], [gallery])
     long_events.append(redraw_ticked_btn.click(redraw_ticked, [project, ticks, part_view], sb_outs))
-    gallery.select(select_shot, [project, gal_ids], [shot_id, shot_info, shot_desc, shot_prompt, shot_img,
-                                                     full_prompt_md, shot_motion, motion_choice, shot_clip])
+    gallery.select(gallery_click, [project, gal_ids, click_mode, ticks],
+                   [shot_id, shot_info, shot_desc, shot_prompt, shot_img, full_prompt_md, shot_motion, motion_choice,
+                    shot_clip, ticks, gallery])
+    ticks.input(show_ticks, [project, gal_ids, ticks], [gallery])
+    click_mode.input(lambda m: gr.update(open=True) if m == CLICK_TICKS else gr.update(), [click_mode], [redraw_acc])
+    thumb_size.input(lambda v: gr.update(columns=3 if v == "Big" else 5), [thumb_size], [gallery])
     long_events.append(redraw_btn.click(save_and_redraw, shot_fields, [shot_img, full_prompt_md, gallery, shot_clip]))
     long_events.append(another_btn.click(another_version, shot_fields,
                                          [shot_img, full_prompt_md, gallery, shot_clip]))
@@ -1928,6 +2211,8 @@ with gr.Blocks(title="Riffmaker") as demo:
 
     upd_outs = [upd_md, upd_rm, upd_parts, upd_parts_btn]
     demo.load(_update_view, None, upd_outs)
+    demo.load(night_report_view, None, [report_box, report_md])
+    report_ok.click(night_report_ok, None, [report_box])
     upd_check.click(lambda: _update_view(True), None, upd_outs)
     upd_rm.click(update_riffmaker, None, [upd_md, upd_rm])
     upd_parts_btn.click(update_parts, [upd_parts], upd_outs)
@@ -1948,9 +2233,14 @@ with gr.Blocks(title="Riffmaker") as demo:
                     [clean_dd, *clean_outs, projects_dd])
 
 if __name__ == "__main__":
+    PORT = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 7870
+    _resume = watchdog.start(PORT)  # the overnight guard (+ its outside helper)
+    if _resume:  # the guard restarted Riffmaker in the middle of a job: continue it
+        import threading
+        threading.Thread(target=resume_after_restart, args=(_resume,), daemon=True, name="resume").start()
     demo.queue(default_concurrency_limit=1).launch(
         server_name="127.0.0.1",
-        server_port=int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 7870,
+        server_port=PORT,
         inbrowser="--open" in sys.argv, css=CSS,
         theme=gr.themes.Base(primary_hue="red", neutral_hue="zinc"),
         allowed_paths=[str(PROJECTS), str(ASSETS)])

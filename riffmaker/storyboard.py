@@ -46,6 +46,15 @@ def art_style_text(sb):
     return ART_STYLES.get(sb.get("art_style") or FROM_REFS)
 
 
+MONO_STYLES = {"Black & white engraving", "Black & white horror film"}
+
+
+def is_mono(art_style):
+    """Black & white art styles: pictures are made grey (colour sneaks in through LoRAs and reference
+    pictures drawn in colour)."""
+    return art_style in MONO_STYLES
+
+
 # ---------------- storage ----------------
 def path(project):
     return Path(project) / "storyboard.json"
@@ -250,12 +259,14 @@ def write_section_shots(analysis, outline, sec_idx, sec_shots, refs, notes="", l
              "focus of the shot, put it first. "
              "Do not include style words (added automatically). 15-35 words.\n"
              "- motion: one sentence for an AI video model saying how the PEOPLE and CREATURES in the picture "
-             "move, with clear big body movement: walking, swinging a sword, raising arms, turning, dancing, "
-             "headbanging, strumming a guitar, hitting drums, singing or screaming into a microphone. "
+             "move. NATURAL, REALISTIC movement is the default: the way a real person would move in that "
+             "moment (breathing, a slow head turn, a step forward, blinking, a hand tightening on a staff, "
+             "hair and cloth stirring in the wind). Big movement ONLY when the shot itself is about an action "
+             "(fighting, running, playing an instrument, singing, headbanging): then show that action clearly. "
              "Then the moving elements (fire, smoke, hair, cloth, debris) and the camera. "
-             "e.g. 'The knight swings his sword overhead and charges forward, cloak whipping, embers flying.' "
-             "Never only the scenery or the camera: someone must move. Calmer in quiet parts, wild and powerful "
-             "in heavy parts. Use plain descriptions, not character names. 15-30 words.\n"
+             "e.g. 'The knight slowly lifts his head and looks toward the horizon, cloak stirring, embers "
+             "drifting.' Someone should move, but never in an exaggerated, jerky or unnatural way. "
+             "Use plain descriptions, not character names. 15-30 words.\n"
              "- characters: names of characters visible in that shot, EXACTLY as written in the character list.\n"
              "Characters marked PERFORMS must be shown performing in many shots, especially in heavy parts "
              "and while lyrics are sung: put the performance with its instrument or microphone in the prompt "
@@ -265,7 +276,44 @@ def write_section_shots(analysis, outline, sec_idx, sec_shots, refs, notes="", l
     got = out.get("shots", [])
     while len(got) < len(sec_shots):
         got.append(dict(got[-1]) if got else {"description": o["scene"], "prompt": o["scene"], "characters": []})
-    return got[:len(sec_shots)]
+    got = got[:len(sec_shots)]
+    try:
+        strip_looks(got, refs)
+    except Exception:
+        pass  # the clean-up is extra: the shots are fine without it
+    return got
+
+
+CLEAN_SCHEMA = {"type": "object", "properties": {"prompts": {"type": "array", "items": {"type": "string"}}},
+                "required": ["prompts"]}
+
+
+def strip_looks(shots, refs):
+    """Strict character descriptions: the story AI sometimes still describes a named character in a shot
+    ("Aldric's long white hair"), which fights the fixed description and makes them look different. A second,
+    careful pass removes those words from the picture instructions (everything else stays)."""
+    names = [c["name"] for c in refs.get("characters", []) if c.get("name")]
+    idx = [i for i, sh in enumerate(shots) if any(n.lower() in sh.get("prompt", "").lower() for n in names)]
+    if not idx:
+        return
+    listing = "\n".join(f"{k + 1}. {shots[i]['prompt']}" for k, i in enumerate(idx))
+    user = (f"Named characters: {', '.join(names)}. Their looks and clothes are added automatically and must "
+            f"not be described here.\nFor each picture instruction below, remove ONLY the words that describe "
+            f"how a NAMED character looks: face, hair, beard, age, body, skin, eyes, clothes, armor, colours of "
+            f"their clothes. Keep the name, what they do, their pose, what they hold or play, the camera, the "
+            f"place, the light, other people and creatures exactly as written. If nothing needs removing, "
+            f"return the instruction unchanged.\n{listing}\n\nReturn the {len(idx)} instructions in order.")
+    out = llm.chat("You edit image-generator prompts precisely and change nothing else.", user,
+                   schema=CLEAN_SCHEMA, temperature=0.1)
+    new = out.get("prompts") or []
+    if len(new) != len(idx):
+        return
+    for i, p in zip(idx, new):
+        old = shots[i]["prompt"]
+        p = (p or "").strip().strip(",")
+        # keep the edit only if it really is the same instruction minus some words
+        if p and len(p) >= 0.5 * len(old) and all(n.lower() in p.lower() for n in names if n.lower() in old.lower()):
+            shots[i]["prompt"] = p
 
 
 def _section_lyrics(analysis, lyric_lines, i):
@@ -386,16 +434,19 @@ def full_prompt(sb, shot):
         name, look = c["name"], _char_text(c)
         if not name:
             continue
-        short = c.get("notes", "").strip() or ", ".join(look.split(",")[:3]) or "a figure"
+        # the band's Looks text is the character's fixed description: used word for word, every time
+        own_looks = c.get("notes", "").strip()
+        short = own_looks or ", ".join(look.split(",")[:3]) or "a figure"
         lora = c.get("lora")
         if lora:  # the character's own trained LoRA: its trigger word calls up exactly that person
             short = f"{lora['trigger']} {short}"
         named = name.lower() in text.lower()
-        while name.lower() in text.lower():
-            i = text.lower().index(name.lower())
-            text = text[:i] + short + text[i + len(name):]
+        # one pass: the label may contain the name itself (name "priest", looks "a priest that ...")
+        text = re.sub(re.escape(name), lambda m: short, text, flags=re.IGNORECASE)
         if not (named or name in shot.get("characters", [])):
             continue
+        if not named:  # in the shot but the prompt doesn't say who: the full description goes in anyway
+            extras.append(f"({short}:1.1)")
         if lora:
             loras.append(f"<lora:{lora['name']}:{lora.get('weight', 0.85)}>")
         if c.get("performs") and is_performing(shot):
@@ -404,15 +455,16 @@ def full_prompt(sb, shot):
         outfit = (c.get("outfit") or "").strip()
         if outfit:  # fixed outfit from the character sheet: the same words in every shot
             extras.append(f"({outfit}:1.15)")
-        desc = (c.get("descriptions") or [""])[0]
-        if desc:  # the notes are already in the label; add a compact description (fewer items when performing)
+        desc = "" if own_looks else (c.get("descriptions") or [""])[0]
+        if desc:  # no Looks written: a compact AI description of their picture (fewer items when performing)
             n_items = (3 if outfit else 6) if perform else (5 if outfit else 10)
             extras.append(", ".join(p.strip() for p in desc.split(",")[:n_items]))
     text = ", ".join(perform + [text]) if perform else text
     preset = art_style_text(sb)
     if preset:  # art style toggle: the preset decides the look (mood notes still set the atmosphere)
         mood = refs["mood"].get("notes", "").strip()
-        parts = [text] + extras + [mood, preset, "highly detailed, cinematic composition"]
+        mono = "(black and white, monochrome:1.3)" if is_mono(sb.get("art_style")) else ""
+        parts = [text] + extras + [mono, mood, preset, "highly detailed, cinematic composition"]
     else:
         style = sb["outline"].get("visual_style", "")
         mood = _group_text(refs, "mood", 1)
@@ -500,16 +552,20 @@ def make_previews(project, sb, ids=None, new_seed=False, progress=None):
     targets = [s for s in sb["shots"] if ids is None or s["id"] in ids]
     if ids is None:
         targets = [s for s in targets if not s.get("preview")]
+    from . import watchdog
     with GPU_LOCK:
         model = _ensure_forge(progress, project, sb.get("art_style"))
         for n, sh in enumerate(targets):
             stopper.check()
+            if watchdog.skipped(project, "preview", sh["id"]):
+                continue  # this shot got stuck again and again: skipped (marked in the morning report)
+            watchdog.piece(project, "preview", sh["id"])
             if progress:
                 progress(n / max(len(targets), 1), desc=f"Preview picture {n + 1}/{len(targets)}")
             if new_seed:
                 sh["seed"] = random.randint(1, 2**31 - 1)
             img, seed = forge.txt2img(full_prompt(sb, sh), *PREVIEW_SIZE, seed=sh["seed"],
-                                      refs=shot_refs(sb, sh), model_title=model)
+                                      refs=shot_refs(sb, sh), model_title=model, mono=is_mono(sb.get("art_style")))
             sh["seed"] = seed
             p = project / "previews" / f"shot_{sh['id']:03d}_{seed}.jpg"
             img.thumbnail((768, 768))
@@ -518,6 +574,7 @@ def make_previews(project, sb, ids=None, new_seed=False, progress=None):
             # approved look changed -> finals and motion clips need redoing
             sh["image"] = sh["image_tall"] = sh["clip"] = sh["clip_tall"] = None
             save(project, sb)
+        watchdog.piece(project, None, None)
     return sb
 
 
@@ -541,7 +598,7 @@ def compare_models(project, sb, shot_id, keys, progress=None):
             if model != pictureai.MODELS[key]["file"]:
                 continue  # Forge couldn't load it
             img, _ = forge.txt2img(full_prompt(sb, sh), *PREVIEW_SIZE, seed=sh["seed"], refs=shot_refs(sb, sh),
-                                   model_title=model)
+                                   model_title=model, mono=is_mono(sb.get("art_style")))
             p = project / "previews" / f"compare_{sh['id']:03d}_{key}.jpg"
             img.thumbnail((768, 768))
             img.save(p, quality=88)
@@ -572,6 +629,7 @@ def make_finals(project, sb, tall=True, progress=None, wide=True, ids=None, enha
     enhance = twice the size with extra detail (pictures already enhanced are kept).
     facefix = find the faces and redraw them sharper (and more like the character)."""
     from . import facefix as ff
+    from . import watchdog
     project = Path(project)
     (project / "final_pictures").mkdir(exist_ok=True)
     sync_loras(project, sb)
@@ -589,22 +647,28 @@ def make_finals(project, sb, tall=True, progress=None, wide=True, ids=None, enha
         model = _ensure_forge(progress, project, sb.get("art_style"))
         for n, (sh, kind) in enumerate(jobs):
             stopper.check()
+            if watchdog.skipped(project, "final", sh["id"]):
+                continue
+            watchdog.piece(project, "final", sh["id"])
             if progress:
                 progress(n / max(len(jobs), 1), desc=f"Final picture {n + 1}/{len(jobs)} ({'16:9' if kind == 'wide' else '9:16'})")
             size = PREVIEW_SIZE if kind == "wide" else TALL_SIZE
             prompt = full_prompt(sb, sh)
+            mono = is_mono(sb.get("art_style"))
             img, _ = forge.txt2img(prompt, *size, seed=sh["seed"], refs=shot_refs(sb, sh),
-                                   hires=True, enhance=enhance, model_title=model)
+                                   hires=True, enhance=enhance, model_title=model, mono=mono)
             if facefix:
                 if progress:
                     progress(n / max(len(jobs), 1), desc=f"Final picture {n + 1}/{len(jobs)}: fixing faces")
-                img, _ = ff.fix(img, prompt, face_ref=_face_ref(sb, sh), seed=sh["seed"], model_title=model)
+                img, _ = ff.fix(img, prompt, face_ref=_face_ref(sb, sh), seed=sh["seed"], model_title=model,
+                                mono=mono)
             key = "image" if kind == "wide" else "image_tall"
             p = project / "final_pictures" / f"shot_{sh['id']:03d}_{kind}{'_hq' if enhance else ''}.png"
             img.save(p)
             sh[key] = str(p)
             sh[key + "_hq"] = enhance
             save(project, sb)
+        watchdog.piece(project, None, None)
     return sb
 
 
@@ -674,14 +738,53 @@ def check_picture(sb, sh):
     return score, problems
 
 
-def check_and_fix(project, sb, ids=None, progress=None, threshold=6, rounds=1):
+LIKE_OK = 6       # "looks like the character" score below this = redraw
+LIKE_STRICT = 8   # with "keep the most alike version": also try again below this
+
+
+def shot_characters(sb, sh):
+    """The named characters in a shot (their refs entries)."""
+    return [c for c in sb["refs"]["characters"] if c.get("name") and c["name"] in sh.get("characters", [])]
+
+
+def check_likeness(sb, sh):
+    """{name: [score, differences]} for every named character in the shot that has a reference."""
+    out = {}
+    for c in shot_characters(sb, sh):
+        score, diff = chars.likeness(c, sh["preview"])
+        if score is not None:
+            out[c["name"]] = [score, diff]
+    return out
+
+
+def quality(sh):
+    """One number for "how good is this version": the AI check score, or the worst likeness if lower."""
+    q = (sh.get("check") or {}).get("score", 10)
+    for score, _ in (sh.get("likeness") or {}).values():
+        q = min(q, score)
+    return q
+
+
+_VERSION_KEYS = ("preview", "seed", "check", "likeness", "image", "image_tall", "clip", "clip_tall")
+
+
+def check_and_fix(project, sb, ids=None, progress=None, threshold=6, rounds=1, best_of=False, only_new=False):
     """Checks the previews (ids, or all) and redraws the bad ones with a new seed (then checks those again).
+    Also checks that every named character looks like their character sheet ("looks like" score).
+    A redraw that turns out worse is thrown away: the better version is kept.
+    best_of = keep trying (up to 3 versions) until characters clearly look like themselves.
+    only_new = skip pictures that were already checked (to continue after a restart).
     Returns (number checked, number redrawn, list of shots still not good)."""
+    from . import watchdog
     project = Path(project)
-    targets = [s["id"] for s in sb["shots"] if s.get("preview") and (ids is None or s["id"] in ids)]
+    like_ok = LIKE_STRICT if best_of else LIKE_OK
+    rounds = max(rounds, 2) if best_of else rounds
+    targets = [s["id"] for s in sb["shots"] if s.get("preview") and (ids is None or s["id"] in ids)
+               and not (only_new and s.get("check"))]
     n_checked = len(targets)
     redrawn = 0
     still_bad = []
+    before = {}  # shot id -> the previous version (to go back to when the redraw is worse)
     for rnd in range(rounds + 1):
         bad = []
         with GPU_LOCK:
@@ -692,18 +795,37 @@ def check_and_fix(project, sb, ids=None, progress=None, threshold=6, rounds=1):
             for n, sid in enumerate(targets):
                 stopper.check()
                 sh = sb["shots"][sid]
+                if watchdog.skipped(project, "check", sid):
+                    continue
+                watchdog.piece(project, "check", sid)
                 if progress:
                     progress(n / max(len(targets), 1),
                              desc=f"AI checks picture {n + 1}/{len(targets)}" + (" (after redraw)" if rnd else ""))
                 score, problems = check_picture(sb, sh)
+                like = check_likeness(sb, sh)
+                unlike = [f"doesn't look like {name}" + (f" ({d})" if d else "")
+                          for name, (sc, d) in like.items() if sc < LIKE_OK]
+                if unlike:
+                    problems = "; ".join(unlike) + (f". {problems}" if problems else "")
+                    score = min(score, 4)
                 sh["check"] = {"score": score, "problems": problems}
-                if score < threshold:
+                sh["likeness"] = like
+                old = before.get(sid)
+                if old and quality(old) > quality(sh):  # the redraw is worse: keep the earlier version
+                    for k in _VERSION_KEYS:
+                        sh[k] = old.get(k)
+                if quality(sh) < threshold or any(sc < like_ok for sc, _ in (sh.get("likeness") or {}).values()):
                     bad.append(sid)
-            save(project, sb)
+                save(project, sb)
+            watchdog.piece(project, None, None)
             llm.unload()
         if not bad or rnd == rounds:
-            still_bad = bad
+            still_bad = [sid for sid in bad if quality(sb["shots"][sid]) < threshold]
             break
+        for sid in bad:
+            sh = sb["shots"][sid]
+            if sid not in before or quality(sh) >= quality(before[sid]):
+                before[sid] = {k: sh.get(k) for k in _VERSION_KEYS}
         make_previews(project, sb, ids=set(bad), new_seed=True, progress=progress)
         redrawn += len(bad)
         targets = bad

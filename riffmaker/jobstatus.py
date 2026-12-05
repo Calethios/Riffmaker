@@ -138,7 +138,7 @@ def begin(title, stages):
                    "units": s[3] if len(s) > 3 else None, "t0": None, "took": None})
     with _lock:
         _job = {"title": title, "stages": st, "cur": -1, "frac": 0.0, "desc": "Starting…", "t0": time.time(),
-                "state": "running", "msg": ""}
+                "state": "running", "msg": "", "t_prog": time.time()}
     if st:
         stage(st[0]["label"])
 
@@ -167,6 +167,7 @@ def stage(label, est=None, units=None, desc=None):
             s["units"] = units
         s["t0"] = now
         j["cur"], j["frac"], j["desc"] = idx, 0.0, desc or s["label"]
+        j["t_prog"] = now
     health()
 
 
@@ -174,10 +175,13 @@ def update(frac=None, desc=None):
     with _lock:
         if not _job:
             return
+        old = (_job["frac"], _job["desc"])
         if frac is not None:
             _job["frac"] = min(max(float(frac), 0.0), 1.0)
         if desc:
             _job["desc"] = desc
+        if (_job["frac"], _job["desc"]) != old:
+            _job["t_prog"] = time.time()  # real progress (the overnight guard watches this)
 
 
 def end(state="done", msg=""):
@@ -275,3 +279,22 @@ class Tracker:
 def track(gr_progress, title, stages):
     begin(title, stages)
     return Tracker(gr_progress)
+
+
+def progress_info():
+    """For the overnight guard: (title, stage label, what it is doing, seconds since the last real progress,
+    the longest normal wait in this stage) or None when no job runs."""
+    with _lock:
+        j = _job
+        if not j:
+            return None
+        st = j["stages"][j["cur"]] if 0 <= j["cur"] < len(j["stages"]) else None
+        per_unit = (st["est"] / st["units"]) if st and st.get("units") else 0
+        return (j["title"], st["label"] if st else "", j["desc"], time.time() - j.get("t_prog", j["t0"]), per_unit)
+
+
+def touch():
+    """Count as progress (e.g. after a pause for heat, so the wait isn't seen as 'stuck')."""
+    with _lock:
+        if _job:
+            _job["t_prog"] = time.time()

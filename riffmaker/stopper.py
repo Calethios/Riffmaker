@@ -27,9 +27,34 @@ def reason():
     return _REASON["why"]
 
 
+_HOLD = {"why": None}  # set by the overnight guard: graphics card too hot / disk full -> wait, don't stop
+
+
+def hold(why):
+    """Make jobs wait at their next check() until release() (why = text for the status panel)."""
+    _HOLD["why"] = why
+
+
+def release():
+    _HOLD["why"] = None
+
+
+def holding():
+    return _HOLD["why"]
+
+
 def check():
     if _EVENT.is_set():
         raise Stopped(_REASON["why"])
+    if _HOLD["why"]:
+        import time
+        from . import jobstatus
+        jobstatus.update(desc=f"⏸ Waiting: {_HOLD['why']}")
+        while _HOLD["why"] and not _EVENT.is_set():
+            time.sleep(5)
+        jobstatus.touch()
+        if _EVENT.is_set():
+            raise Stopped(_REASON["why"])
 
 
 def on_stop(fn):
@@ -48,6 +73,7 @@ def request(why="stop"):
         except Exception:
             pass
     try:
-        forge.interrupt()
+        if why != "watchdog" or forge.URL == forge.OWN_URL:  # the guard never touches the band's own Forge
+            forge.interrupt()
     except Exception:
         pass

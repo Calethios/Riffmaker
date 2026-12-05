@@ -64,10 +64,11 @@ def motion_prompt(shot):
     if m:
         return m
     base = (shot.get("description") or shot.get("prompt") or "").strip().rstrip(".")
+    # natural movement is the default; the shot's own words (description/prompt) say if there is an action
     heavy = shot.get("energy") == "heavy" or shot.get("intensity", 0) >= 0.6
-    extra = ("The figures move with big powerful motions, swinging and headbanging, hair and cloth whipping, "
-             "embers flying, shaky camera." if heavy else
-             "The figures move slowly and naturally, turning their heads and walking, cloth and hair moving in "
+    extra = ("The figures move naturally and realistically, doing what the scene shows, hair and cloth moving, "
+             "embers flying." if heavy else
+             "The figures move slowly and naturally, breathing, turning their heads, cloth and hair moving in "
              "the wind, drifting fog.")
     return f"{base}. {extra}"
 

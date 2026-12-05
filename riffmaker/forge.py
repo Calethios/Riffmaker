@@ -221,10 +221,10 @@ def _cn_model(name):
     return None
 
 
-def _b64(img):
+def _b64(img, gray=False):
     if isinstance(img, (str, Path)):
         img = Image.open(img)
-    img = img.convert("RGB")
+    img = img.convert("L").convert("RGB") if gray else img.convert("RGB")
     img.thumbnail((768, 768))
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -256,17 +256,26 @@ def _b64_full(img):
     return base64.b64encode(buf.getvalue()).decode()
 
 
+MONO_NEGATIVE = "(color, colorful, saturated colors, purple, sepia:1.3), "
+
+
+def to_mono(img):
+    """Black & white art styles: the picture AI and colour reference pictures still sneak in colour."""
+    return img.convert("L").convert("RGB")
+
+
 def txt2img(prompt, width, height, seed=-1, refs=None, hires=False, negative=NEGATIVE, model_title="",
-            enhance=False):
+            enhance=False, mono=False):
     """Generate one picture.
 
     refs: list of (image_path, kind, weight[, guidance_start]), kind = "style"/"look" or "face".
+    mono: black & white art style (grey reference pictures, colour in the negative prompt, grey result).
     Returns (PIL image, seed used).
     """
     pf = _profile(model_title)
     payload = {
         "prompt": pf["prefix"] + prompt + pf["suffix"],
-        "negative_prompt": pf["negative"] + negative,
+        "negative_prompt": pf["negative"] + (MONO_NEGATIVE if mono else "") + negative,
         "width": width,
         "height": height,
         "seed": seed,
@@ -288,14 +297,14 @@ def txt2img(prompt, width, height, seed=-1, refs=None, hires=False, negative=NEG
         payload.update({"enable_hr": True, "hr_scale": 1.5, "hr_upscaler": "Lanczos",
                         "denoising_strength": 0.4, "hr_second_pass_steps": pf["hr_steps"],
                         "hr_sampler_name": pf["sampler"], "hr_scheduler": pf["scheduler"]})
-    payload.update(_ref_units(refs))
+    payload.update(_ref_units(refs, gray=mono))
     r = _req("/sdapi/v1/txt2img", payload, timeout=900)
     img = Image.open(io.BytesIO(base64.b64decode(r["images"][0]))).convert("RGB")
     info = json.loads(r.get("info") or "{}")
-    return img, int(info.get("seed", seed))
+    return (to_mono(img) if mono else img), int(info.get("seed", seed))
 
 
-def _ref_units(refs):
+def _ref_units(refs, gray=False):
     units = []
     for ref in (refs or [])[:3]:
         path, kind, weight = ref[:3]
@@ -306,29 +315,30 @@ def _ref_units(refs):
         if not model:
             continue
         units.append({"enabled": True, "module": IPA_MODULE, "model": model, "weight": weight,
-                      "image": _b64(path), "resize_mode": "Crop and Resize", "processor_res": 512,
+                      "image": _b64(path, gray), "resize_mode": "Crop and Resize", "processor_res": 512,
                       "guidance_start": start, "guidance_end": 1.0,
                       "control_mode": "Balanced", "pixel_perfect": False})
     return {"alwayson_scripts": {"ControlNet": {"args": units}}} if units else {}
 
 
 def inpaint(img, mask, prompt, seed=-1, refs=None, denoise=0.4, size=(1024, 1024), negative=NEGATIVE,
-            model_title="", padding=48):
+            model_title="", padding=48, mono=False):
     """Redraw only the white part of `mask` (PIL 'L'), at `size` resolution ("only masked"), and paste it
     back. Used to fix faces."""
     pf = _profile(model_title)
     payload = {
         "init_images": [_b64_full(img)], "mask": _b64_full(mask.convert("RGB")),
-        "prompt": pf["prefix"] + prompt + pf["suffix"], "negative_prompt": pf["negative"] + negative,
+        "prompt": pf["prefix"] + prompt + pf["suffix"], "negative_prompt": pf["negative"] + (MONO_NEGATIVE if mono else "") + negative,
         "seed": seed, "steps": pf["inpaint_steps"], "cfg_scale": pf["cfg"],
         "sampler_name": pf["sampler"], "scheduler": pf["scheduler"],
         "denoising_strength": denoise, "width": size[0], "height": size[1],
         "inpaint_full_res": True, "inpaint_full_res_padding": padding, "mask_blur": 8,
         "inpainting_fill": 1, "resize_mode": 0, "send_images": True, "save_images": False,
     }
-    payload.update(_ref_units(refs))
+    payload.update(_ref_units(refs, gray=mono))
     r = _req("/sdapi/v1/img2img", payload, timeout=900)
-    return Image.open(io.BytesIO(base64.b64decode(r["images"][0]))).convert("RGB")
+    img = Image.open(io.BytesIO(base64.b64decode(r["images"][0]))).convert("RGB")
+    return to_mono(img) if mono else img
 
 
 def refresh_loras():
