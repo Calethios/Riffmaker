@@ -1066,8 +1066,8 @@ def _part_card(proj, sb, view):
         n = len(sb["outline"]["sections"])
         flagged = sum(1 for s in sb["shots"] if (s.get("check") or {}).get("score", 10) < CHECK_OK)
         return (f"**{len(oks)} of {n} parts marked as good.** Tip: pick one part at a time above, check its "
-                f"shots, then click **✔ This part looks good**." + (f" ⚠ {flagged} shots were flagged by the AI "
-                                                                    f"check." if flagged else ""))
+                f"shots, then click **✔ This part looks good**." + (f" ⚠ {flagged} shot{'s were' if flagged != 1 else ' was'} "
+                                                                    f"flagged by the AI check." if flagged else ""))
     idx = int(view.split(":")[0]) - 1
     o = sb["outline"]["sections"][idx]
     a = an.load(Path(proj) / "analysis.json")
