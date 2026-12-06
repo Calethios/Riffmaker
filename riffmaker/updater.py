@@ -24,7 +24,7 @@ CACHE = ROOT / "logs" / "update_check.json"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
 EVERY = 6 * 3600
 # never replaced by an update (the user's data, big downloads, this PC's settings)
-KEEP = {"venv", "projects", "models", "loras", "logs", "components", "downloads", ".git",
+KEEP = {"venv", "projects", "models", "loras", "logs", "components", "downloads", ".git", "character_packs",
         "riffmaker_settings.json", "components_installed.json"}
 KEEP_TOOLS = {"lora-trainer", "uv", "7zr.exe"}
 

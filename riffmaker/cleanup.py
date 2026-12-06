@@ -10,7 +10,7 @@ PARTS = {
     "Storyboard previews": (["previews"], ["preview"]),
     "Character sheets": (["characters"], []),
     "Vocals and work files": (["vocals.wav", "line_check.wav", "shots_used.json", "clips/jobs.json",
-                               "characters/*/lora_train"], []),
+                               "characters/*/lora_train", "render_parts"], []),
     "Finished videos": (["*.mp4"], []),
 }
 KEEP_VIDEOS = ["Moving clips", "Full-quality pictures", "Storyboard previews", "Character sheets",

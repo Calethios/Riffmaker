@@ -39,7 +39,7 @@ class FilmLook:
     def __init__(self, W, H, style, seed=7):
         self.p = FILM_LOOKS.get(style)
         self.W, self.H = W, H
-        self.rng = random.Random(seed)
+        self.seed = seed
         if not self.p:
             return
         r = np.random.default_rng(seed)
@@ -76,7 +76,7 @@ class FilmLook:
         p = self.p
         if not p:
             return img
-        rng = self.rng
+        rng = random.Random(self.seed * 1000003 + frame_no)  # the same frame always looks the same
         # flicker + crushed blacks in one lookup table
         flick = 1.0 + rng.uniform(-p["flicker"], p["flicker"])
         lut = [min(255, max(0, int((v - p["black"]) * p["gain"] * flick * 255 / (255 - p["black"]))))

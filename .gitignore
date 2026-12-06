@@ -30,3 +30,6 @@ tools/uv/
 installer/stage/
 installer/output/
 tools/download_models.sh
+
+# Character packs are the user's own
+character_packs/

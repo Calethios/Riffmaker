@@ -71,6 +71,15 @@ STEPS
    - If a LoRA was trained for another picture AI than the project now uses, a big warning
      appears at the top of step 2 with two buttons: "Train them again for this picture AI"
      or "Switch the picture AI" back to the one the LoRA was made for.
+   - CHARACTER PACKS (reuse a character in later songs): "Save as character pack" puts
+     everything of that character in one .zip file in Riffmaker's "character_packs" folder:
+     name, looks, outfit, what they do, your pictures, the ticked sheet pictures and the
+     LoRA (untick "Include the LoRA" for a small file without it). Inside there is also a
+     character.txt you can read. In another project click "Load a character pack" on an
+     empty character and pick the .zip: everything is filled in and the LoRA works right
+     away, no training. The pack keeps working even after the old project is deleted.
+     A LoRA only fits the picture AI it was trained for: if the new project uses another
+     one, the warning above appears.
 
    ART STYLE: "From my reference pictures" copies the look of your Style/Mood pictures;
    the other choices (oil painting, 70s album cover, black & white horror film, ...) give
@@ -130,6 +139,14 @@ STEPS
    - Movement: each shot has a "Movement" line for the video AI and "Make this shot move?"
      (Auto / Always / Never). "Make moving clip" makes one moving clip to check
      (first "Loading the video AI", about 2-3 minutes, then the clip).
+   - CHANGE THE SHOT LIST (click a shot, open "Change the shot list"):
+       "Use my own picture for this shot": your photo or drawing instead of the AI picture
+         (also in 9:16; the AI check and "Apply art style" leave it alone).
+       "Swap with shot #": two shots trade pictures and text; the cuts stay on the same beats.
+       "Split in two": cut a long shot on the bar nearest its middle. The second half starts
+         with the same picture: click "Try another version" or change its instructions.
+       "Remove this shot": the shot next to it (same part of the song) fills its time.
+     This also works after the video is made: see EDITING A FINISHED VIDEO below.
 
 4. Make the video.
    - "Draft" uses the preview pictures: quick check of story + timing.
@@ -153,6 +170,14 @@ STEPS
      "Best settings for this deadline": Riffmaker picks the best quality that still finishes
      in time (Enhance or Final, clip quality, time limit) and tells you what it chose.
    - Your step 4 settings are saved with the project when you click Make video.
+   - EDITING A FINISHED VIDEO: change shots, pictures, movement or lyrics, then click
+     "Make video" again with the same settings. Pictures and moving clips that didn't change
+     are reused, and the video itself is redrawn only in the 10-second pieces where something
+     changed (the message says e.g. "3 of 36 parts drawn again"). One changed shot takes a
+     minute or two instead of the whole render. Changing a setting that touches every frame
+     (color look, effects, film look, quality) redraws everything, as before.
+     The kept pieces are in the project's "render_parts" folder; Clean up deletes them with
+     the "Vocals and work files".
 
 PAUSE (step 4): "Pause (safe to shut down)" finishes the current small piece, saves
    everything and remembers all your step 4 settings. When the panel says "Paused - safe
@@ -181,7 +206,7 @@ CLEAN UP (bottom of the page): pick a project to see how much space each part us
 
 Stable Diffusion Forge and the storyboard AI start and stop by themselves in the
 background. Everything is saved in the "projects" folder, one folder per song.
-Character LoRAs are in the "loras" folder.
+Character LoRAs are in the "loras" folder, character packs in "character_packs".
 
 ROUGH TIMES (RTX 4070) - the status panel and step 4 give better, learned numbers
    Story interview: ~20 s per question; story plan ~1-2 min

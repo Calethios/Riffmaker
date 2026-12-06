@@ -9,6 +9,8 @@ Effects (all scaled by the 'effects' strength and the song's intensity):
   - color grade, vignette, film grain
 """
 import bisect
+import hashlib
+import json
 import math
 import os
 import random
@@ -287,6 +289,7 @@ class Renderer:
         self.fx = effects
         self.grade = GRADES.get(grade)
         self.grain = grain
+        self.seed = seed
         self.rng = random.Random(seed)
         self.beats = analysis["beats"]
         self.bars = set(round(b, 3) for b in analysis["bars"])
@@ -484,6 +487,8 @@ class Renderer:
         return src.resize((self.W, self.H), Image.BILINEAR, box=box)
 
     def frame_at(self, t, frame_no):
+        # shake depends only on the frame number, so a part of the video rendered on its own looks the same
+        self.rng = random.Random(self.seed * 1000003 + frame_no)
         k = max(bisect.bisect_right(self.starts, t) - 1, 0)
         shot = self.shots[k]
         inten = intensity_at(self.a, t)
@@ -528,32 +533,20 @@ def render(analysis, shots, out_path, fmt="16:9 (YouTube)", draft=False, fps=30,
            effects=1.0, grade="Doom (dark, cold, desaturated)", grain=1.0,
            t_start=0.0, t_end=None, progress=None, lyrics=None, lyric_style="Off",
            lyric_mode="Word by word", title="", subtitle="", title_start=True, title_end=True, hq=False,
-           film="Off", atmosphere="Off"):
-    W, H = FORMATS[fmt]
-    if hq and not draft:  # Enhance: 1440p (YouTube also streams 1440p uploads at a much higher quality)
-        W, H = W * 4 // 3, H * 4 // 3
-    if draft:
-        W, H, fps = int(W * DRAFT_SCALE) // 2 * 2, int(H * DRAFT_SCALE) // 2 * 2, 24
+           film="Off", atmosphere="Off", parts_dir=None, stats=None):
+    """Render the video to out_path. With parts_dir (full-length videos only) it is made in 10-second parts
+    that are kept: the next render redraws only the parts where something changed and reuses the rest.
+    stats (a dict) gets {"parts", "redrawn"} then."""
     t_end = analysis["duration"] if t_end is None else min(t_end, analysis["duration"])
     clip_len = t_end - t_start
-
-    r = Renderer(analysis, shots, W, H, fps=fps, effects=effects, grade=grade, grain=grain,
-                 lyrics=lyrics, lyric_style=lyric_style, lyric_mode=lyric_mode, film=film, atmosphere=atmosphere)
-    r.hq = hq
-    if title and (title_start or title_end):
-        short = clip_len < analysis["duration"] - 0.5
-        start_win = (t_start + 0.6, t_start + (3.5 if short else 6.0)) if title_start else None
-        end_win = (max(t_start, t_end - (4.0 if short else 7.0)), t_end) if title_end else None
-        if lyrics:  # keep the lyrics and the title apart
-            first = min((l["start"] for l in lyrics if l["start"] >= t_start), default=None)
-            if start_win and first is not None and first < start_win[1]:
-                start_win = (start_win[0], max(start_win[0] + 2.0, first - 0.3))
-        r.title_layer = TitleLayer(title, subtitle, lyric_style, W, H, start_win, end_win)
-
-    if has_nvenc():
-        vcodec = ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "19", "-b:v", "0"]
-    else:
-        vcodec = ["-c:v", "libx264", "-preset", "medium", "-crf", "18"]
+    r, settings = renderer_for(analysis, shots, fmt, draft=draft, fps=fps, effects=effects, grade=grade,
+                               grain=grain, t_start=t_start, t_end=t_end, lyrics=lyrics, lyric_style=lyric_style,
+                               lyric_mode=lyric_mode, title=title, subtitle=subtitle, title_start=title_start,
+                               title_end=title_end, hq=hq, film=film, atmosphere=atmosphere)
+    W, H, fps, vcodec = settings["W"], settings["H"], settings["fps"], settings["vcodec"]
+    if parts_dir and t_start <= 0.01 and t_end >= analysis["duration"] - 0.01:
+        return _render_parts(r, analysis, shots, out_path, fmt, fps, vcodec, Path(parts_dir), progress, stats,
+                             settings)
 
     afilter = []
     if t_start > 0.01 or t_end < analysis["duration"] - 0.01:  # a clip (e.g. for Shorts)
@@ -592,3 +585,181 @@ def render(analysis, shots, out_path, fmt="16:9 (YouTube)", draft=False, fps=30,
     if proc.returncode != 0:
         raise RuntimeError(f"Video encoder failed:\n{err[-2000:]}")
     return str(out_path)
+
+
+# ---------- part-by-part rendering (post-render editing: only changed parts are drawn again) ----------
+PART_SECS = 10
+_CODE = None
+
+
+def _code_stamp():
+    """Changes when the drawing code changes (an update), so old parts aren't mixed with new ones."""
+    global _CODE
+    if _CODE is None:
+        h = hashlib.md5()
+        for f in ("render.py", "fx.py", "analysis.py"):
+            h.update((Path(__file__).parent / f).read_bytes())
+        _CODE = h.hexdigest()[:10]
+    return _CODE
+
+
+def _stamp(p):
+    if p and os.path.exists(p):
+        st = os.stat(p)
+        return [str(p), st.st_size, int(st.st_mtime)]
+    return None
+
+
+def part_signature(r, analysis, shots, t0, t1, settings):
+    """Everything that can change what frames t0..t1 look like. Same signature = same frames."""
+    k0 = max(bisect.bisect_right(r.starts, t0) - 1, 0)
+    k1 = max(bisect.bisect_right(r.starts, t1) - 1, 0)
+    tall = r.H > r.W
+    used = []
+    for k in range(max(k0 - 1, 0), min(k1 + 1, len(shots) - 1) + 1):  # the shot before too: crossfades
+        s = shots[k]
+        pic = (s.get("image_tall") if tall else None) or s.get("image")
+        used.append([k == 0, s["start"], s["end"],  # not the shot number: adding a shot renumbers later ones s.get("transition"), s.get("camera"), s.get("intensity"),
+                     s.get("section_label"), _stamp(pic) or pic, _stamp(r._clip_path(s))])
+    lyr = []
+    lay = r.lyrics
+    if lay.style and lay.lines:
+        i0 = max(bisect.bisect_right(lay.starts, t0 + 0.15) - 1, 0)
+        i1 = bisect.bisect_right(lay.starts, t1 + 0.15)  # lines that have started by the end of the part
+        lyr = [ln for ln in lay.lines[i0:i1] if ln["end"] + 0.5 >= t0]  # ...and haven't faded out before it
+    title = None
+    tl = r.title_layer
+    if tl and any(a < t1 and b > t0 for a, b in (tl.wins or [])):
+        title = [tl.title, tl.subtitle, tl.wins]
+    beats = [b for b in analysis["beats"] if t0 - 1 < b < t1]
+    hits = [h for h in analysis["hits"] if t0 - 1 < h < t1]
+    bars = sorted(round(b, 3) for b in analysis["bars"] if t0 - 1 < b < t1)
+    inten = [round(intensity_at(analysis, t0 + i * 0.25), 4) for i in range(int((t1 - t0) * 4) + 1)]
+    key = json.dumps([_code_stamp(), settings, round(t0, 4), round(t1, 4), analysis["duration"], used, lyr,
+                      title, beats, hits, bars, inten], sort_keys=True, default=str)
+    return hashlib.md5(key.encode()).hexdigest()[:16]
+
+
+def _tag(settings):
+    return f"{settings['W']}x{settings['H']}{'_draft' if settings['draft'] else ''}"
+
+
+def plan_parts(r, analysis, shots, settings, parts_dir):
+    """[(first frame, end frame, file, already made)] covering the whole song."""
+    fps = settings["fps"]
+    n_frames = int(analysis["duration"] * fps)
+    step = PART_SECS * fps
+    tag = _tag(settings)
+    out = []
+    for f0 in range(0, n_frames, step):
+        f1 = min(f0 + step, n_frames)
+        sig = part_signature(r, analysis, shots, f0 / fps, f1 / fps, settings)
+        dst = Path(parts_dir) / f"{tag}_{f0 // step:03d}_{sig}.mp4"
+        out.append((f0, f1, dst, dst.exists() and dst.stat().st_size > 0))
+    return out
+
+
+def _encode_part(r, f0, f1, settings, dst, done, total, progress, fmt, duration):
+    fps, W, H = settings["fps"], settings["W"], settings["H"]
+    tmp = dst.with_name(dst.stem + ".part.mp4")
+    cmd = [ffmpeg_exe(), "-y", "-hide_banner", "-loglevel", "error",
+           "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "-",
+           *settings["vcodec"], "-pix_fmt", "yuv420p", "-an", str(tmp)]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for f in range(f0, f1):
+            proc.stdin.write(r.frame_at(f / fps, f).tobytes())
+            if f % 15 == 0 and stopper.requested():
+                proc.kill()
+                proc.wait()
+                tmp.unlink(missing_ok=True)
+                stopper.check()
+            if progress and f % 15 == 0:
+                sec = int(f / fps)
+                progress((done + f - f0) / max(total, 1),
+                         desc=f"Rendering {fmt}: the changed part at {sec // 60}:{sec % 60:02d} "
+                              f"(of {int(duration) // 60}:{int(duration) % 60:02d})")
+        proc.stdin.close()
+    except (BrokenPipeError, OSError):  # the encoder stopped early; its own error is reported below
+        pass
+    err = proc.stderr.read().decode(errors="ignore")
+    proc.wait()
+    if proc.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"Video encoder failed:\n{err[-2000:]}")
+    tmp.replace(dst)
+
+
+def _render_parts(r, analysis, shots, out_path, fmt, fps, vcodec, parts_dir, progress, stats, settings):
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    tag = _tag(settings)
+    parts = plan_parts(r, analysis, shots, settings, parts_dir)
+    todo = [p for p in parts if not p[3]]
+    total = sum(f1 - f0 for f0, f1, _, _ in todo)
+    done = 0
+    for f0, f1, dst, _ in todo:
+        _encode_part(r, f0, f1, settings, dst, done, total, progress, fmt, analysis["duration"])
+        done += f1 - f0
+    if progress:
+        progress(1.0, desc=f"Joining the parts of the {fmt} video")
+    lst = parts_dir / f"{tag}_list.txt"
+    lst.write_text("".join(f"file '{p[2].as_posix()}'\n" for p in parts), encoding="utf-8")
+    tmp = Path(out_path).with_name(Path(out_path).stem + ".part.mp4")
+    cmd = [ffmpeg_exe(), "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(lst),
+           "-t", f"{analysis['duration']:.3f}", "-i", analysis["audio_path"], "-map", "0:v", "-map", "1:a",
+           "-c:v", "copy", "-c:a", "aac", "-b:a", "320k", "-shortest", "-movflags", "+faststart", str(tmp)]
+    res = subprocess.run(cmd, capture_output=True)
+    lst.unlink(missing_ok=True)
+    if res.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError("Joining the video parts failed:\n" + res.stderr.decode(errors="ignore")[-2000:])
+    tmp.replace(out_path)
+    keep = {p[2].name for p in parts}
+    for f in parts_dir.glob(f"{tag}_*.mp4"):  # parts of earlier versions of this video
+        if f.name not in keep:
+            f.unlink(missing_ok=True)
+    if stats is not None:
+        stats.update(parts=len(parts), redrawn=len(todo))
+    return str(out_path)
+
+
+def changed_share(analysis, shots, fmt, parts_dir, **kw):
+    """How much of a full-length render must be drawn again (0..1), for time estimates."""
+    try:
+        r, settings = renderer_for(analysis, shots, fmt, **kw)
+        parts = plan_parts(r, analysis, shots, settings, parts_dir)
+        return sum(f1 - f0 for f0, f1, _, ok in parts if not ok) / max(sum(f1 - f0 for f0, f1, _, _ in parts), 1)
+    except Exception:  # only an estimate
+        return 1.0
+
+
+def renderer_for(analysis, shots, fmt="16:9 (YouTube)", draft=False, fps=30, effects=1.0,
+                 grade="Doom (dark, cold, desaturated)", grain=1.0, t_start=0.0, t_end=None, lyrics=None,
+                 lyric_style="Off", lyric_mode="Word by word", title="", subtitle="", title_start=True,
+                 title_end=True, hq=False, film="Off", atmosphere="Off", **_):
+    """The Renderer (with title layer) and the settings render() uses: (renderer, settings dict)."""
+    W, H = FORMATS[fmt]
+    if hq and not draft:  # Enhance: 1440p (YouTube also streams 1440p uploads at a much higher quality)
+        W, H = W * 4 // 3, H * 4 // 3
+    if draft:
+        W, H, fps = int(W * DRAFT_SCALE) // 2 * 2, int(H * DRAFT_SCALE) // 2 * 2, 24
+    t_end = analysis["duration"] if t_end is None else min(t_end, analysis["duration"])
+    clip_len = t_end - t_start
+    r = Renderer(analysis, shots, W, H, fps=fps, effects=effects, grade=grade, grain=grain,
+                 lyrics=lyrics, lyric_style=lyric_style, lyric_mode=lyric_mode, film=film, atmosphere=atmosphere)
+    r.hq = hq
+    if title and (title_start or title_end):
+        short = clip_len < analysis["duration"] - 0.5
+        start_win = (t_start + 0.6, t_start + (3.5 if short else 6.0)) if title_start else None
+        end_win = (max(t_start, t_end - (4.0 if short else 7.0)), t_end) if title_end else None
+        if lyrics:  # keep the lyrics and the title apart
+            first = min((l["start"] for l in lyrics if l["start"] >= t_start), default=None)
+            if start_win and first is not None and first < start_win[1]:
+                start_win = (start_win[0], max(start_win[0] + 2.0, first - 0.3))
+        r.title_layer = TitleLayer(title, subtitle, lyric_style, W, H, start_win, end_win)
+    if has_nvenc():
+        vcodec = ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "19", "-b:v", "0"]
+    else:
+        vcodec = ["-c:v", "libx264", "-preset", "medium", "-crf", "18"]
+    return r, dict(W=W, H=H, fps=fps, draft=draft, effects=effects, grade=grade, grain=grain, hq=hq, film=film,
+                   atmosphere=atmosphere, lyric_style=lyric_style, lyric_mode=lyric_mode, vcodec=vcodec)

@@ -573,6 +573,8 @@ def make_previews(project, sb, ids=None, new_seed=False, progress=None):
             sh["preview"] = str(p)
             # approved look changed -> finals and motion clips need redoing
             sh["image"] = sh["image_tall"] = sh["clip"] = sh["clip_tall"] = None
+            for k in ("clip_hq", "clip_tall_hq", "image_hq", "image_tall_hq", "own_picture"):
+                sh.pop(k, None)  # the old sharpened clips / flags belong to the old picture
             save(project, sb)
         watchdog.piece(project, None, None)
     return sb
@@ -610,7 +612,11 @@ def restyle(project, sb, art_style, progress=None):
     """Art style toggle after the storyboard exists: same story and seeds, new look; redraws all previews."""
     sb["art_style"] = art_style
     for sh in sb["shots"]:
+        if sh.get("own_picture"):  # the band's own picture stays
+            continue
         sh["preview"] = sh["image"] = sh["image_tall"] = sh["clip"] = sh["clip_tall"] = None
+        for k in ("clip_hq", "clip_tall_hq", "image_hq", "image_tall_hq"):
+            sh.pop(k, None)
     save(project, sb)
     return make_previews(project, sb, progress=progress)
 
@@ -663,7 +669,8 @@ def make_finals(project, sb, tall=True, progress=None, wide=True, ids=None, enha
                 img, _ = ff.fix(img, prompt, face_ref=_face_ref(sb, sh), seed=sh["seed"], model_title=model,
                                 mono=mono)
             key = "image" if kind == "wide" else "image_tall"
-            p = project / "final_pictures" / f"shot_{sh['id']:03d}_{kind}{'_hq' if enhance else ''}.png"
+            # the seed in the name: shot numbers move when shots are split or removed, names must stay unique
+            p = project / "final_pictures" / f"shot_{sh['id']:03d}_{sh['seed']}_{kind}{'_hq' if enhance else ''}.png"
             img.save(p)
             sh[key] = str(p)
             sh[key + "_hq"] = enhance
@@ -780,7 +787,7 @@ def check_and_fix(project, sb, ids=None, progress=None, threshold=6, rounds=1, b
     like_ok = LIKE_STRICT if best_of else LIKE_OK
     rounds = max(rounds, 2) if best_of else rounds
     targets = [s["id"] for s in sb["shots"] if s.get("preview") and (ids is None or s["id"] in ids)
-               and not (only_new and s.get("check"))]
+               and not (only_new and s.get("check")) and not s.get("own_picture")]  # never redraw own pictures
     n_checked = len(targets)
     redrawn = 0
     still_bad = []
@@ -830,3 +837,91 @@ def check_and_fix(project, sb, ids=None, progress=None, threshold=6, rounds=1, b
         redrawn += len(bad)
         targets = bad
     return n_checked, redrawn, still_bad
+
+
+# ---------- changing the shot list after the fact (post-render editing) ----------
+# Where a shot sits in the song stays with the slot; what it shows moves with the content.
+SLOT_KEYS = {"id", "start", "end", "section", "section_label", "energy", "intensity", "transition", "camera"}
+CLIP_KEYS = ("clip", "clip_tall", "clip_hq", "clip_tall_hq")
+
+
+def _renumber(sb):
+    for i, s in enumerate(sb["shots"]):
+        s["id"] = i
+
+
+def swap_shots(sb, a, b):
+    """Shots a and b trade what they show (picture, clip, prompts...); the timing stays where it was."""
+    sa, sb_ = sb["shots"][a], sb["shots"][b]
+    missing = object()
+    for k in (set(sa) | set(sb_)) - SLOT_KEYS:
+        va, vb = sa.pop(k, missing), sb_.pop(k, missing)
+        if vb is not missing:
+            sa[k] = vb
+        if va is not missing:
+            sb_[k] = va
+    return sb
+
+
+def remove_shot(sb, i):
+    """Remove shot i; the shot before it (or after it) in the same part of the song fills its time."""
+    shots = sb["shots"]
+    s = shots[i]
+    if i > 0 and shots[i - 1]["section"] == s["section"]:
+        shots[i - 1]["end"] = s["end"]
+    elif i + 1 < len(shots) and shots[i + 1]["section"] == s["section"]:
+        shots[i + 1]["start"] = s["start"]
+        if s.get("transition") == "fade_in":
+            shots[i + 1]["transition"] = "fade_in"
+    else:
+        raise ValueError("This is the only shot in its part of the song, so it can't be removed "
+                         "(swap it or give it another picture instead).")
+    del shots[i]
+    _renumber(sb)
+    return sb
+
+
+def split_shot(sb, i, analysis, min_len=1.5):
+    """Cut shot i in two on the bar (or beat) nearest its middle. The new second half starts as a copy of the
+    shot without a moving clip: give it a new version or another picture. Returns the new shot's number."""
+    shots = sb["shots"]
+    s = shots[i]
+    lo, hi = s["start"] + min_len, s["end"] - min_len
+    if hi < lo:
+        raise ValueError(f"This shot is too short to split ({s['end'] - s['start']:.1f} s; each half needs "
+                         f"at least {min_len:.1f} s).")
+    mid = (s["start"] + s["end"]) / 2
+    cuts = [t for t in analysis.get("bars", []) if lo <= t <= hi] or \
+           [t for t in analysis.get("beats", []) if lo <= t <= hi] or [mid]
+    cut = round(min(cuts, key=lambda t: abs(t - mid)), 3)
+    new = json.loads(json.dumps(s))
+    for k in CLIP_KEYS:  # a clip shows the movement of the whole old shot: not for a half
+        new[k] = None
+    new.pop("check", None)
+    new["start"], new["transition"] = cut, "cut"
+    s["end"] = cut
+    shots.insert(i + 1, new)
+    _renumber(sb)
+    return i + 1
+
+
+def use_own_picture(project, sb, i, picture):
+    """Shot i shows the band's own picture (copied into the project) instead of an AI one, also in 9:16."""
+    from PIL import Image
+    s = sb["shots"][i]
+    d = Path(project) / "previews"
+    d.mkdir(exist_ok=True)
+    n = 1
+    while (d / f"own_{i:03d}_{n}.png").exists():
+        n += 1
+    dst = d / f"own_{i:03d}_{n}.png"
+    with Image.open(picture) as im:
+        im.convert("RGB").save(dst)
+    s["preview"] = s["image"] = s["image_tall"] = str(dst)
+    s["image_hq"] = s["image_tall_hq"] = True  # Final/Enhance must not draw over it
+    s["own_picture"] = True
+    for k in CLIP_KEYS:
+        s[k] = None
+    s.pop("check", None)
+    s.pop("likeness", None)
+    return str(dst)

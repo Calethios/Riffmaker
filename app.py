@@ -25,7 +25,7 @@ from riffmaker import motion  # noqa: E402
 from riffmaker import characters as chars  # noqa: E402
 from riffmaker import cleanup, forge, stopper  # noqa: E402
 from riffmaker import facefix, fx, interview, jobstatus, lora, pictureai, videoplan, watchdog  # noqa: E402
-from riffmaker import components, updater  # noqa: E402
+from riffmaker import charpack, components, updater  # noqa: E402
 import functools  # noqa: E402
 
 ROOT = Path(__file__).parent
@@ -722,6 +722,41 @@ def _test_pics_md(c):
             + "".join(cells))
 
 
+def save_char_pack(proj, k, name, looks, outfit, performs, pics, with_lora):
+    """📦 One character (text, pictures, sheet, LoRA) as a .zip in character_packs/."""
+    if not proj:
+        raise gr.Error("Open a project first.")
+    try:
+        out = charpack.export(proj, int(k) + 1, name, looks, outfit, performs, _pic_paths(pics), bool(with_lora))
+    except ValueError as e:
+        raise gr.Error(str(e))
+    size = out.stat().st_size
+    size = f"{size / 1e6:.0f} MB" if size >= 1e6 else f"{max(size // 1000, 1)} KB"
+    gr.Info(f"Saved {out.name} ({size}) in Riffmaker's character_packs folder.")
+    return gr.update(value=str(out), visible=True)
+
+
+def load_char_pack(proj, k, pack):
+    """📥 Fill this character tab from a character pack."""
+    if not proj:
+        raise gr.Error("Open or analyze a song first: a character pack goes into a project.")
+    if not pack:
+        raise gr.Error("Pick a character pack (.zip) first.")
+    slot = int(k) + 1
+    try:
+        c, refs, notes = charpack.import_pack(proj, slot, _pic_paths([pack])[0])
+    except ValueError as e:
+        raise gr.Error(str(e))
+    msg = f"{c['name']} loaded into character {slot}."
+    if c.get("lora"):
+        now = pictureai.for_project(proj)
+        if c["lora"].get("model", pictureai.DEFAULT) != now:
+            msg += " Its LoRA was trained for another picture AI: see the warning at the top of step 2."
+    gr.Info(" ".join([msg, *notes]))
+    return (c["name"], c.get("looks", ""), c.get("outfit", ""), c.get("performs", ""), refs,
+            _grid_value(proj, slot), _lora_md(proj, slot), gr.update(visible=False), *_mismatch_outputs(proj))
+
+
 def remove_char_lora(proj, k):
     if proj:
         lora.remove(proj, int(k) + 1)
@@ -1216,7 +1251,11 @@ def show_ticks(proj, ids, ticks):
 
 def select_shot(proj, ids, evt: gr.SelectData):
     sb = sbm.load(proj)
-    s = sb["shots"][ids[evt.index] if ids else evt.index]
+    return _shot_fields(sb, sb["shots"][ids[evt.index] if ids else evt.index])
+
+
+def _shot_fields(sb, s):
+    """The shot editor (step 3) filled in for shot s."""
     info = (f"**Shot #{s['id'] + 1}** · {_fmt(s['start'])}–{_fmt(s['end'])} ({s['end'] - s['start']:.1f} s) · "
             f"section {s['section'] + 1} ({s['energy']}) · characters: {', '.join(s.get('characters', [])) or '-'}")
     clip = s.get("clip") if s.get("clip") and Path(s["clip"]).exists() else None
@@ -1289,6 +1328,75 @@ def make_shot_clip(proj, shot_id, desc, prompt, move, choice, ids, speed=None, p
 def save_shot_motion(proj, shot_id, desc, prompt, move, choice, ids):
     sb, _ = _save_shot_text(proj, shot_id, desc, prompt, move, choice)
     return _gallery(sb, set(ids) if ids else None)
+
+
+# ---- changing the shot list (post-render editing; Make video then only redraws the changed parts) ----
+def _shot_list_changed(proj, view, sid, msg):
+    """Storyboard view + shot editor after the shot list changed."""
+    sb = sbm.load(proj)
+    sid = min(max(int(sid), 0), len(sb["shots"]) - 1)
+    gr.Info(msg)
+    return (*_storyboard_outputs(proj, view=view), *_shot_fields(sb, sb["shots"][sid]))
+
+
+def _shot_to_edit(proj, shot_id):
+    if not proj or shot_id is None or shot_id < 0:
+        raise gr.Error("Click a shot in the storyboard first.")
+    sb = sbm.load(proj)
+    if not sb or int(shot_id) >= len(sb["shots"]):
+        raise gr.Error("Click a shot in the storyboard first.")
+    return sb, int(shot_id)
+
+
+def own_picture_for_shot(proj, shot_id, view, picture):
+    sb, i = _shot_to_edit(proj, shot_id)
+    if not picture:
+        raise gr.Error("Pick a picture first.")
+    try:
+        sbm.use_own_picture(proj, sb, i, _pic_paths([picture])[0])
+    except OSError:
+        raise gr.Error("That file couldn't be opened as a picture.")
+    sbm.save(proj, sb)
+    return _shot_list_changed(proj, view, i, f"Shot #{i + 1} now shows your picture (also in 9:16). "
+                                             "Make video redraws only that part of the video.")
+
+
+def swap_shot(proj, shot_id, view, other):
+    sb, i = _shot_to_edit(proj, shot_id)
+    try:
+        j = int(str(other).strip().lstrip("#")) - 1
+    except (TypeError, ValueError):
+        j = -1
+    if not 0 <= j < len(sb["shots"]) or j == i:
+        raise gr.Error(f"Type the number of another shot (1 to {len(sb['shots'])}).")
+    sbm.swap_shots(sb, i, j)
+    sbm.save(proj, sb)
+    return _shot_list_changed(proj, view, j, f"Shots #{i + 1} and #{j + 1} swapped places (the cuts stay on the "
+                                             f"same beats). Showing #{j + 1}, where this shot is now.")
+
+
+def split_shot(proj, shot_id, view):
+    sb, i = _shot_to_edit(proj, shot_id)
+    a = an.load(Path(proj) / "analysis.json")
+    try:
+        new = sbm.split_shot(sb, i, a)
+    except ValueError as e:
+        raise gr.Error(str(e))
+    sbm.save(proj, sb)
+    return _shot_list_changed(proj, view, new, f"Shot #{i + 1} is now two shots (#{i + 1} and #{new + 1}). "
+                                               f"The second half shows the same picture: click 'Try another "
+                                               f"version' or change its instructions.")
+
+
+def remove_shot(proj, shot_id, view):
+    sb, i = _shot_to_edit(proj, shot_id)
+    try:
+        sbm.remove_shot(sb, i)
+    except ValueError as e:
+        raise gr.Error(str(e))
+    sbm.save(proj, sb)
+    return _shot_list_changed(proj, view, max(i - 1, 0), f"Shot #{i + 1} removed; the shot next to it fills its "
+                                                         f"time. The shots after it moved up one number.")
 
 
 @stoppable
@@ -1484,16 +1592,35 @@ def _make_video(proj, source, own_images, outputs, quality, pace, effects, grain
                   title=(title or "").strip() or _song_name(proj), subtitle=subtitle or "",
                   title_start="At the start" in (title_where or []), title_end="At the end" in (title_where or []))
     wide = tall = short = None
+    parts_dir = proj / "render_parts"  # kept 10-second parts: the next render only redraws what changed
 
-    def stage(label):
-        if source.startswith("AI"):
+    def stage(label, fmt=None):
+        if not source.startswith("AI"):
+            return
+        st_ = next((x for x in plan["stages"] if x[0] == label), None)
+        if fmt and st_:  # only the changed parts are drawn: scale the estimate (and the learned speed units)
+            share = render.changed_share(a, shots, fmt, parts_dir, **{k: v for k, v in common.items()
+                                                                        if k != "progress"})
+            tr.stage(label, st_[1] * share + 5, (st_[3] or 0) * share)
+        else:
             tr.stage(label)
+
+    def reused(name, stats):
+        if stats.get("parts") and stats["redrawn"] < stats["parts"]:
+            notes.append(f"{name}: {stats['redrawn']} of {stats['parts']} parts drawn again "
+                         f"(the rest hadn't changed, so it was reused).")
     if videoplan.WIDE in outputs:
-        stage("Rendering the 16:9 video")
-        wide = render.render(a, shots, proj / f"video_16x9_{tag}.mp4", fmt="16:9 (YouTube)", **common)
+        stage("Rendering the 16:9 video", "16:9 (YouTube)")
+        rs = {}
+        wide = render.render(a, shots, proj / f"video_16x9_{tag}.mp4", fmt="16:9 (YouTube)", parts_dir=parts_dir,
+                             stats=rs, **common)
+        reused("16:9 video", rs)
     if videoplan.TALL_FULL in outputs:
-        stage("Rendering the 9:16 video")
-        tall = render.render(a, shots, proj / f"video_9x16_{tag}.mp4", fmt="9:16 (Shorts)", **common)
+        stage("Rendering the 9:16 video", "9:16 (Shorts)")
+        rs = {}
+        tall = render.render(a, shots, proj / f"video_9x16_{tag}.mp4", fmt="9:16 (Shorts)", parts_dir=parts_dir,
+                             stats=rs, **common)
+        reused("9:16 video", rs)
     if videoplan.SHORT in outputs:
         stage("Rendering the Shorts clip")
         start, end = videoplan.short_window(a, short_len, short_start)
@@ -1856,6 +1983,7 @@ with gr.Blocks(title="Riffmaker") as demo:
         with gr.Tabs():
             char_inputs = []
             char_parts = []
+            pack_parts = []
 
             def pic_strip(label):
                 """Picture strip + 'Add pictures' (click it again to add more) + 'Clear'."""
@@ -1902,9 +2030,19 @@ with gr.Blocks(title="Riffmaker") as demo:
                                                    "in 6 new poses, each with a 'looks like' score.")
                         unlora_btn = gr.Button("Remove LoRA", size="sm")
                     lora_md = gr.Markdown()
+                    with gr.Row():
+                        pack_btn = gr.Button("📦 Save as character pack", size="sm")
+                        pack_lora = gr.Checkbox(label="Include the LoRA (~85 MB)", value=True, scale=0,
+                                                min_width=220)
+                        load_pack = gr.UploadButton("📥 Load a character pack", file_count="single",
+                                                    file_types=[".zip"], size="sm")
+                    pack_file = gr.File(label="Character pack (also saved in Riffmaker's character_packs folder)",
+                                        visible=False, interactive=False)
                     slot = gr.Number(k, visible=False)
                     char_parts.append((slot, n, d, o, p, f, grid, sheet_btn, train_btn, more_cb, unlora_btn,
                                        lora_md))
+                    pack_parts.append((slot, n, d, o, p, f, grid, lora_md, pack_btn, pack_lora, load_pack,
+                                       pack_file))
             with gr.Tab("Backgrounds"):
                 bg_files = pic_strip("Places / landscapes / buildings")
                 bg_notes = gr.Textbox(label="Notes (optional)", placeholder="e.g. ruined cathedral, endless swamp")
@@ -2015,6 +2153,17 @@ with gr.Blocks(title="Riffmaker") as demo:
                                              info="Auto = depends on the choice in step 4.", scale=2)
                     motion_save_btn = gr.Button("Save", scale=1)
                     clip_btn = gr.Button("🎬 Make moving clip (a few minutes)", scale=2)
+                with gr.Accordion("✂ Change the shot list (own picture, swap, split, remove)", open=False):
+                    gr.Markdown("Also after the video is made: **Make video** then only redraws the parts of the "
+                                "video that changed (a minute or two instead of the whole song).")
+                    with gr.Row():
+                        own_pic_btn = gr.UploadButton("🖼 Use my own picture for this shot", file_count="single",
+                                                      file_types=["image"], size="sm")
+                        split_btn = gr.Button("✂ Split in two", size="sm")
+                        remove_btn = gr.Button("🗑 Remove this shot", size="sm", variant="stop")
+                    with gr.Row():
+                        swap_no = gr.Textbox(label="Swap with shot #", placeholder="e.g. 5", max_lines=1, scale=1)
+                        swap_btn = gr.Button("⇄ Swap the two shots", size="sm", scale=1)
             with gr.Column(scale=2):
                 shot_img = gr.Image(label="Preview", interactive=False)
                 shot_clip = gr.Video(label="Moving clip", interactive=False, autoplay=True, loop=True)
@@ -2141,6 +2290,10 @@ with gr.Blocks(title="Riffmaker") as demo:
         long_events.append(train_btn.click(train_char_lora, [project, slot, more_cb], [lora_md, *mismatch_outs]))
         unlora_btn.click(remove_char_lora, [project, slot], [lora_md])
         grid.click(lambda pr, k: _lora_md(pr, int(k) + 1), [project, slot], [lora_md])
+    for (slot, n, d, o, p, f, grid, lora_md, pack_btn, pack_lora, load_pack, pack_file) in pack_parts:
+        pack_btn.click(save_char_pack, [project, slot, n, d, o, p, f, pack_lora], [pack_file])
+        load_pack.upload(load_char_pack, [project, slot, load_pack],
+                         [n, d, o, p, f, grid, lora_md, pack_file, *mismatch_outs])
     open_btn.click(open_project, [projects_dd],
                    [summary, plot, sections, project, *sb_outs, *ly_outs, idea, *char_restore, *iv_outs,
                     *settings_comps, cont_row, cont_md, art_style, pic_ai, pic_ai_md, pic_ai3, pic_ai3_md,
@@ -2189,6 +2342,12 @@ with gr.Blocks(title="Riffmaker") as demo:
     long_events.append(clip_btn.click(make_shot_clip, [*shot_fields, motion_speed],
                                       [shot_clip, gallery, motion_choice]))
     long_events.append(sec_btn.click(rewrite_section, [project, sec_dd, sec_notes], sb_outs))
+    shot_outs = [shot_id, shot_info, shot_desc, shot_prompt, shot_img, full_prompt_md, shot_motion, motion_choice,
+                 shot_clip]
+    own_pic_btn.upload(own_picture_for_shot, [project, shot_id, part_view, own_pic_btn], [*sb_outs, *shot_outs])
+    swap_btn.click(swap_shot, [project, shot_id, part_view, swap_no], [*sb_outs, *shot_outs])
+    split_btn.click(split_shot, [project, shot_id, part_view], [*sb_outs, *shot_outs])
+    remove_btn.click(remove_shot, [project, shot_id, part_view], [*sb_outs, *shot_outs])
     est_inputs = [project, source, outputs, quality, short_len, short_start, motion_mode, motion_speed, motion_limit,
                   ready_by, film_dd, atmo_dd, facefix_cb]
     for comp in est_inputs[1:]:
@@ -2243,4 +2402,4 @@ if __name__ == "__main__":
         server_port=PORT,
         inbrowser="--open" in sys.argv, css=CSS,
         theme=gr.themes.Base(primary_hue="red", neutral_hue="zinc"),
-        allowed_paths=[str(PROJECTS), str(ASSETS)])
+        allowed_paths=[str(PROJECTS), str(ASSETS), str(charpack.PACK_DIR)])
