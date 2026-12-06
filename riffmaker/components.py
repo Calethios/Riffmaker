@@ -261,10 +261,16 @@ def _install_framepack(c, progress):
 
 
 def _python310():
-    """A Python 3.10 for the trainer's own environment: uv's, or the one Riffmaker runs on."""
-    uv = TOOLS / "uv" / "uv.exe"
-    if uv.exists():
-        return [str(uv), "venv", "--python", "3.10"]
+    """A Python 3.10 for the trainer's own environment (with pip): the installer's real cpython-3.10.* folder,
+    else the one Riffmaker runs on. Not `uv venv`: it points at uv's folder shortcut, which Windows 11 refuses
+    ("untrusted mount point", os error 448), and it makes no pip."""
+    for d in sorted((ROOT / "python").glob("cpython-3.10.*"), reverse=True):
+        try:
+            junction = d.lstat().st_file_attributes & 0x400   # FILE_ATTRIBUTE_REPARSE_POINT
+        except (OSError, AttributeError):
+            junction = True
+        if not junction and (d / "python.exe").exists():
+            return [str(d / "python.exe"), "-m", "venv"]
     base = Path(sys.base_prefix) / "python.exe"
     return [str(base), "-m", "venv"]
 

@@ -47,7 +47,9 @@ try {
             Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
             Sort-Object Name -Descending | Select-Object -First 1
         if (-not $base -or -not (Test-Path "$($base.FullName)\python.exe")) { throw "Python install failed" }
-        & $uv venv "$Root\venv" --python "$($base.FullName)\python.exe" --system-certs
+        # Python's own venv module, so the environment points at the real folder (uv venv would point at
+        # the shortcut, which Windows 11 refuses with "untrusted mount point", os error 448)
+        & "$($base.FullName)\python.exe" -m venv --without-pip "$Root\venv"
         if ($LASTEXITCODE) { throw "Making the Python environment failed" }
     }
     Say "Installing Riffmaker's Python packages (about 5 GB, can take 10-30 minutes)"
