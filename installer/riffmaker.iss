@@ -138,7 +138,7 @@ function SetupArgs(Param: String): String;
 var
   Parts: String;
 begin
-  Parts := 'forge,dreamshaper,face_finder';
+  Parts := 'forge,dreamshaper,face_finder,person_finder';
   if WizardIsComponentSelected('realvis') then Parts := Parts + ',realvis';
   if WizardIsComponentSelected('animagine') then Parts := Parts + ',animagine';
   if WizardIsComponentSelected('ollama') then Parts := Parts + ',ollama';

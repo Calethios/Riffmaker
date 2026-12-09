@@ -7,12 +7,17 @@ import random
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+SEVENTIES = "70s music video (warm fade, glow, star filters)"
 FILM_LOOKS = {
     "Off": None,
     "Light film (subtle flicker and dust)": dict(flicker=0.025, weave=0.6, dust=0.35, scratch=0.04, black=10,
                                                  gain=1.03, vignette=0.0),
     "Old horror film (flicker, dust, scratches)": dict(flicker=0.06, weave=1.6, dust=0.8, scratch=0.18,
                                                        black=22, gain=1.10, vignette=0.35),
+    # a 1970s music video: warm faded colour, soft glow around every light, star filters on the brightest
+    # points, a little softness and grain-free gentle flicker (no dust or scratches: it was well-kept film)
+    SEVENTIES: dict(flicker=0.012, weave=0.35, dust=0.08, scratch=0.0, black=0, gain=1.0, vignette=0.22,
+                    seventies=True, fade=26, warm=(1.06, 1.0, 0.86), glow=0.42, stars=0.7, soft=0.22),
 }
 ATMOSPHERES = ["Off", "Smoke", "Embers", "Smoke + embers", "Falling ash"]
 
@@ -72,11 +77,68 @@ class FilmLook:
         else:
             self.vig = None
 
+    def _seventies(self, img, flick):
+        """Warm lifted blacks, soft focus, halation glow and star filters (all from small copies: cheap)."""
+        p = self.p
+        f, (wr, wg, wb) = p["fade"], p["warm"]
+        lut = []
+        for w in (wr, wg, wb):
+            lut += [min(255, int(f + v * (255 - f) / 255 * w * flick)) for v in range(256)]
+        img = img.point(lut)
+        W, H = img.size
+        small = img.resize((max(1, W // 8), max(1, H // 8)), Image.BILINEAR)
+        if p["soft"]:
+            soft = small.filter(ImageFilter.GaussianBlur(1.2)).resize((W, H), Image.BILINEAR)
+            img = Image.blend(img, soft, p["soft"])
+        lum = np.asarray(small.convert("L"), dtype=np.float32)
+        hi = np.clip((lum - 170) / 85, 0, 1)
+        if p["glow"] and hi.max() > 0:
+            g = Image.fromarray((hi * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(3))
+            g = g.resize((W, H), Image.BILINEAR)
+            warm = Image.merge("RGB", (g.point(lambda v: int(v * p["glow"])),
+                                       g.point(lambda v: int(v * p["glow"] * 0.72)),
+                                       g.point(lambda v: int(v * p["glow"] * 0.45))))
+            img = ImageChops.screen(img, warm)
+        if p["stars"]:
+            pts = np.argwhere(lum > 236)
+            if len(pts):
+                star = Image.new("L", (W // 2, H // 2), 0)
+                d = ImageDraw.Draw(star)
+                order = np.argsort(-lum[pts[:, 0], pts[:, 1]])
+                taken = []
+                for y, x in pts[order][:60]:
+                    if any(abs(y - ty) + abs(x - tx) < 6 for ty, tx in taken):
+                        continue  # one star per light, not a cluster
+                    taken.append((y, x))
+                    cx, cy, n = x * 4 + 2, y * 4 + 2, W // 60
+                    a = int(140 * p["stars"])
+                    d.line([(cx - n, cy), (cx + n, cy)], fill=a, width=1)
+                    d.line([(cx, cy - n), (cx, cy + n)], fill=a, width=1)
+                    m = n // 2
+                    d.line([(cx - m, cy - m), (cx + m, cy + m)], fill=a // 2, width=1)
+                    d.line([(cx - m, cy + m), (cx + m, cy - m)], fill=a // 2, width=1)
+                    if len(taken) >= 10:
+                        break
+                star = star.filter(ImageFilter.GaussianBlur(0.8)).resize((W, H), Image.BILINEAR)
+                img = ImageChops.screen(img, Image.merge("RGB", (star, star, star.point(lambda v: int(v * 0.85)))))
+        return img
+
     def apply(self, img, frame_no):
         p = self.p
         if not p:
             return img
         rng = random.Random(self.seed * 1000003 + frame_no)  # the same frame always looks the same
+        if p.get("seventies"):
+            img = self._seventies(img, 1.0 + rng.uniform(-p["flicker"], p["flicker"]))
+            if p["weave"]:
+                dy = int(round(rng.gauss(0, p["weave"])))
+                if dy:
+                    img = ImageChops.offset(img, 0, dy)
+            if rng.random() < 0.55 * p["dust"]:
+                img = ImageChops.multiply(img, self.dust[rng.randrange(len(self.dust))])
+            if self.vig is not None:
+                img = ImageChops.multiply(img, self.vig)
+            return img
         # flicker + crushed blacks in one lookup table
         flick = 1.0 + rng.uniform(-p["flicker"], p["flicker"])
         lut = [min(255, max(0, int((v - p["black"]) * p["gain"] * flick * 255 / (255 - p["black"]))))

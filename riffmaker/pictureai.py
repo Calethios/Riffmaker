@@ -156,6 +156,32 @@ def remember(project, choice=None, art_style=None):
     _file(project).write_text(json.dumps(d))
 
 
+def youtube_safe(project):
+    """The project's "YouTube-safe pictures" choice (step 2). Off unless the band ticked it."""
+    return bool(_read(project).get("youtube_safe", False)) if project else False
+
+
+def flowing(project):
+    """The project's "Flowing scenes" choice (step 2): shots inside a scene flow into each other, no cuts."""
+    return bool(_read(project).get("flowing", False)) if project else False
+
+
+def set_flowing(project, on):
+    if not project or not Path(project).exists():
+        return
+    d = _read(project)
+    d["flowing"] = bool(on)
+    _file(project).write_text(json.dumps(d))
+
+
+def set_youtube_safe(project, on):
+    if not project or not Path(project).exists():
+        return
+    d = _read(project)
+    d["youtube_safe"] = bool(on)
+    _file(project).write_text(json.dumps(d))
+
+
 def for_project(project, art_style=None):
     """The model this project draws with; also sets the speed factor for time estimates."""
     from . import jobstatus

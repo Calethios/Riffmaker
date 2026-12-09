@@ -45,6 +45,21 @@ STEPS
 2. Your idea, characters and reference art.
    Write your idea and add reference pictures (backgrounds, mood, style) with "+ Add pictures".
 
+   The story AI only shows the people and groups your idea, story or character list name:
+   no band or musicians unless you ask for them (or a character "plays guitar" etc.).
+   "YouTube-safe pictures" (tick box, off by default): adds "no nudity" to every picture.
+   Leave it off if it makes your characters look overdressed.
+
+   FLOWING SCENES (tick box "Flowing scenes", off by default; tick it BEFORE "Write storyboard"):
+   one continuous film instead of shot after shot. The story AI tells the video in scenes
+   (one place, one continuous action over several shots). Inside a scene each next picture
+   is drawn over the previous one, and each moving clip ends exactly on the next shot's
+   picture: no cut, the camera keeps rolling. Cuts only between scenes. In step 3 these
+   shots show an arrow; click a shot to tick/untick "Flows into the next shot (no cut)".
+   "How this shot starts" (step 3, per shot): cut, dissolve, fade in, or "Prism echo (70s)":
+   the shot arrives as a fan of fading copies, like the 70s prism lens. Use it on a few big moments.
+   Every shot in a scene gets a moving clip, so the video takes longer to make.
+
    FIRST pick the ART STYLE and the PICTURE AI (they are now at the top of step 2): the
    character sheets and LoRAs are made with them.
 
@@ -53,10 +68,15 @@ STEPS
      word in every shot, so describe the character exactly as they must always look.
      (No Looks written? The AI writes them from the character's picture; you see them in
      step 2 afterwards and can change them.) 1-3 pictures of the character are optional but help a lot.
+     Best: a face close-up AND a full-body picture. The sheet takes the face from the close-up
+     and the outfit from the full-body picture (in any order; among similar ones, the first).
      "What they do in the video" (e.g. "plays a flying-V guitar") makes them perform.
    - Click "Make character sheet": 18 pictures of that character (poses, angles,
      close-ups, full body), about 5 minutes.
    - TICK every picture where the face AND the outfit are right (the box on each picture).
+     Your own pictures of the character show up there too (marked "yours"): tick them to
+     train the LoRA on them as well, with or without a sheet. Small pictures are enlarged
+     sharply first; still, big clear pictures give the best LoRA.
      Ticks are saved right away. Not happy? Change Looks/Outfit and make a new sheet:
      ticked pictures are kept.
    - With 8 or more ticked: "Train character LoRA" (about 25 minutes, the PC is busy
@@ -83,7 +103,16 @@ STEPS
 
    ART STYLE: "From my reference pictures" copies the look of your Style/Mood pictures;
    the other choices (oil painting, 70s album cover, black & white horror film, ...) give
-   every shot that look. Black & white styles always come out black & white.
+   every shot that look. Black & white styles always come out black & white, except
+   characters with "Keep in colour" ticked (see below).
+
+   KEEP IN COLOUR (per character): tick "🎨 Keep in colour when the world is grey" and that
+   character stays in colour in a grey world: in black & white art styles, and in shots set to
+   "Grey world" (step 3). Everything else in those pictures turns grey: the place, the other
+   people. Tick it BEFORE making the character sheet, so the sheet and the LoRA are in colour.
+   Riffmaker finds the character in every picture by the outline and colours of the people in
+   it; if they can't be found, the picture turns all grey and the caption says so (redraw it).
+   Moving clips get the same treatment, frame by frame (about 20-30 seconds per clip).
 
    PICTURE AI: which picture model draws everything (one per video, so faces stay the same).
    "Automatic" (default) picks the best one for the art style:
@@ -147,6 +176,16 @@ STEPS
          with the same picture: click "Try another version" or change its instructions.
        "Remove this shot": the shot next to it (same part of the song) fills its time.
      This also works after the video is made: see EDITING A FINISHED VIDEO below.
+   - COLOUR AND CHANGE OVER TIME (click a shot, open "Colour and change over time"):
+       "Colour of this shot": As the art style / Grey world (only "keep in colour" characters
+         in colour) / Full colour. E.g. a grey church, then full colour once the doors open.
+       "During the shot it changes into...": describe the same picture after a change, e.g.
+         "the same tree, fire gone, covered in green leaves and pink blossoms". During the shot
+         the second picture spreads in, patch by patch, over the first (same place, same
+         framing). "Colour after the change": e.g. grey before, full colour after.
+       Click "Save & redraw": the preview shows the start, "After the change" the end.
+       Change shots don't get a moving clip (the two pictures would not line up). The story
+       AI also suggests changes by itself when your idea describes one (🌱 in the caption).
 
 4. Make the video.
    - "Draft" uses the preview pictures: quick check of story + timing.
@@ -154,6 +193,8 @@ STEPS
    - "Final + Enhance": pictures at twice the size, moving clips AI-sharpened, 1440p video.
      Slowest.
    - "Film look": light film or old horror film (flicker, dust, scratches, deep blacks).
+     "70s music video": warm faded colour, soft glow around lights, star sparkles on the
+     brightest points, long dreamy dissolves. Goes well with the colour look "70s music video".
    - "Atmosphere": smoke, embers, smoke + embers or falling ash over the picture,
      stronger in the heavy parts.
    - "Fix faces": after each final picture, faces are found and redrawn sharper and more
@@ -192,8 +233,14 @@ OVERNIGHT GUARD (always on, nothing to set): during long jobs Riffmaker checks t
    3 times in a row; after an hour of good running it gets 3 new tries). A shot that gets
    stuck twice is skipped so the rest still gets done. If the graphics card gets very hot
    (90 °C) or the disk is almost full, the job waits instead and goes on when it's OK.
-   Your own Forge and Ollama are never touched. In the morning a report at the top of the
-   page tells you what happened; click "OK, got it" to hide it.
+   Your own Forge and Ollama are never touched.
+   While a job makes pictures, clips or the video, the guard's panel sits at the bottom left:
+   "All fine" or what it is doing (waiting for the card to cool, starting a stuck part again),
+   with green ticks for: work moving, the helper running, graphics card heat, disk space and
+   restarts used. It disappears when the job ends. When a job of
+   30 minutes or more ends (or the guard had to step in), a report appears at the top of the
+   page by itself. If all went well it says "No problems: the guard didn't have to step in."
+   Click "OK, got it" to hide it.
 
 STOP: the red "Stop" buttons (steps 2, 3 and 4) stop whatever is being made, within
    a few seconds. Everything finished before the stop is kept. Closing the black window

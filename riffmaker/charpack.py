@@ -83,7 +83,7 @@ def export(project, slot, name, looks, outfit, performs, references, with_lora=T
     include = with_lora and have_lora
     d = {"format": FORMAT, "riffmaker": VERSION, "exported": time.strftime("%Y-%m-%d %H:%M"),
          "name": name, "looks": looks.strip(), "outfit": (outfit or "").strip(),
-         "performs": (performs or "").strip(),
+         "performs": (performs or "").strip(), "keep_colour": bool(c.get("keep_colour")),
          "references": [], "approved": [], "sheet_style": c.get("sheet_style"), "sheet_model": c.get("sheet_model"),
          "ai_descriptions": _descriptions(project, [str(p) for p in refs]), "lora_included": include}
     if have_lora:
@@ -183,7 +183,7 @@ def import_pack(project, slot, pack):
         c = {"name": d["name"], "looks": d.get("looks", ""), "outfit": d.get("outfit", ""),
              "performs": d.get("performs", ""), "sheet": list(appr), "approved": list(appr),
              "sheet_style": d.get("sheet_style"), "sheet_model": d.get("sheet_model"), "lora": None,
-             "from_pack": Path(pack).name}
+             "from_pack": Path(pack).name, "keep_colour": bool(d.get("keep_colour"))}
         L = d.get("lora")
         if L and d.get("lora_included") and _member(z, "lora", L.get("file")):
             new_name = lora._names(project, slot)[0]  # this project's own copy: Clean up deletes only that one

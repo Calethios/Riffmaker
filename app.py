@@ -25,7 +25,7 @@ from riffmaker import motion  # noqa: E402
 from riffmaker import characters as chars  # noqa: E402
 from riffmaker import cleanup, forge, stopper  # noqa: E402
 from riffmaker import facefix, fx, interview, jobstatus, lora, pictureai, videoplan, watchdog  # noqa: E402
-from riffmaker import charpack, components, updater  # noqa: E402
+from riffmaker import charpack, colourkey, components, updater  # noqa: E402
 import functools  # noqa: E402
 
 ROOT = Path(__file__).parent
@@ -144,6 +144,15 @@ def stoppable(fn):
 def night_report_view():
     show, md = watchdog.report_md()
     return gr.update(visible=show), md
+
+
+def night_report_poll(last):
+    """Show the report as soon as a long job ends, without reloading the page."""
+    show, md = watchdog.report_md()
+    key = md if show else ""
+    if key == last:
+        return gr.skip(), gr.skip(), last
+    return gr.update(visible=show), md, key
 
 
 def night_report_ok():
@@ -633,11 +642,23 @@ def _grid_value(proj, slot):
         return json.dumps({"pics": []})
     c = chars.get(proj, slot)
     appr = [p for p in c.get("approved", []) if Path(p).exists()]
-    pics = [p for p in c.get("sheet", []) if Path(p).exists()]
-    pics = [p for p in appr if p not in pics] + pics
+    ticked = {str(Path(p).resolve()) for p in appr}
+    pics = []  # the band's own pictures first, then the sheet; nothing twice
+    for p in chars.own_pictures(proj, slot) + appr + [p for p in c.get("sheet", []) if Path(p).exists()]:
+        if str(Path(p).resolve()) not in {str(Path(q).resolve()) for q in pics}:
+            pics.append(p)
     return json.dumps({"project": str(Path(proj).resolve()), "slot": slot,
-                       "pics": [{"path": p, "url": _file_url(p), "checked": p in appr,
-                                 "kind": chars.pose_of(p)[1]} for p in pics]})
+                       "pics": [{"path": p, "url": _file_url(p), "checked": str(Path(p).resolve()) in ticked,
+                                 "own": chars.is_own(p), "kind": chars.pose_of(p)[1]} for p in pics]})
+
+
+def own_pictures_changed(proj, k, gal):
+    """The picture strip of a character changed: its pictures join the tick grid (for LoRA training)."""
+    if not proj:
+        return json.dumps({"pics": []}), ""
+    k = int(k)
+    chars.update(proj, k + 1, own=_copy_refs(proj, gal, f"character_{k + 1}"))
+    return _grid_value(proj, k + 1), _lora_md(proj, k + 1)
 
 
 def _lora_md(proj, slot):
@@ -646,7 +667,7 @@ def _lora_md(proj, slot):
     c = chars.get(proj, slot)
     n = len([p for p in c.get("approved", []) if Path(p).exists()])
     L = c.get("lora")
-    if not c.get("sheet"):
+    if not c.get("sheet") and not chars.own_pictures(proj, slot) and not n:
         return ""
     if L and chars.lora_ready(L):
         msg = (f"🧠 **LoRA trained** ({L.get('made', '')}, {len(L.get('trained_on', []))} pictures): "
@@ -755,6 +776,46 @@ def load_char_pack(proj, k, pack):
     gr.Info(" ".join([msg, *notes]))
     return (c["name"], c.get("looks", ""), c.get("outfit", ""), c.get("performs", ""), refs,
             _grid_value(proj, slot), _lora_md(proj, slot), gr.update(visible=False), *_mismatch_outputs(proj))
+
+
+def set_keep_colour(proj, k, keep):
+    """Step 2 tick '🎨 Keep in colour when the world is grey' (saved right away in characters.json)."""
+    if not proj:
+        raise gr.Error("Analyze a song first (step 1).")
+    slot = int(k) + 1
+    c = chars.update(proj, slot, keep_colour=bool(keep))
+    sb = sbm.load(proj)
+    if sb and sbm.sync_keep_colour(proj, sb):
+        sbm.save(proj, sb)
+    name = c.get("name") or f"Character {slot}"
+    if keep and not colourkey.available():
+        gr.Warning("The person-outline finder (models/yolo11n-seg.pt) is missing: grey shots will be all grey. "
+                   "Use 'Updates and parts' to install it.")
+    elif keep and c.get("sheet"):
+        gr.Info(f"{name} will stay in colour. Their character sheet was drawn before: if it is grey, make it "
+                "again (and train the LoRA again) so the picture AI learns their colours. Pictures already drawn "
+                "change when they are redrawn.")
+    elif keep:
+        gr.Info(f"{name} will stay in colour in grey shots.")
+    return None
+
+
+def set_flowing(proj, on):
+    if not proj:
+        raise gr.Error("Analyze a song first (step 1).")
+    pictureai.set_flowing(proj, on)
+
+
+def set_youtube_safe(proj, on):
+    if not proj:
+        raise gr.Error("Analyze a song first (step 1).")
+    pictureai.set_youtube_safe(proj, on)
+    gr.Info("YouTube-safe pictures " + ("on: the AIs avoid nudity." if on else
+                                        "off. Pictures drawn from now on follow your descriptions as they are."))
+
+
+def _keep_values(proj):
+    return [bool(chars.get(proj, k + 1).get("keep_colour")) if proj else False for k in range(N_CHARS)]
 
 
 def remove_char_lora(proj, k):
@@ -969,6 +1030,7 @@ def interview_start(proj, idea, art_style, bg_files, bg_notes, mood_files, mood_
     refs = sbm.describe_refs(proj, refs, progress=tr)
     tr.stage("Thinking of the first question")
     a = an.load(proj / "analysis.json")
+    sbm.set_safety(proj)  # the project's 'YouTube-safe pictures' choice
     with sbm.GPU_LOCK:
         llm.start()
         forge.make_room()
@@ -992,6 +1054,7 @@ def interview_answer(proj, choice, own, progress=gr.Progress()):
                                                         "interview", 1)])
     tr(0.1, "Thinking of the next question")
     a = an.load(Path(proj) / "analysis.json")
+    sbm.set_safety(proj)  # the project's 'YouTube-safe pictures' choice
     with sbm.GPU_LOCK:
         llm.start()
         forge.make_room()
@@ -1010,6 +1073,7 @@ def interview_plan(proj, progress=gr.Progress()):
     tr = jobstatus.track(progress, "Story plan", [("Writing the story plan", jobstatus.speed("plan"), "plan", 1)])
     tr(0.1, "Writing the story plan from your answers")
     a = an.load(Path(proj) / "analysis.json")
+    sbm.set_safety(proj)  # the project's 'YouTube-safe pictures' choice
     with sbm.GPU_LOCK:
         llm.start()
         forge.make_room()
@@ -1071,6 +1135,9 @@ def _gallery(sb, ids=None, ticked=None):
             continue
         tick = "✅ " if ticked and s["id"] in ticked else ""
         moving = "🎬 " if s.get("clip") else ""
+        moving += "🌱 " if sbm.has_change(s) else ""
+        moving += "➡ " if s.get("flow") else ""
+        moving += f"⚠ {s['colour_note']} · " if s.get("colour_note") else ""
         chk = s.get("check") or {}
         warn = f"⚠ {chk.get('problems', '')[:80]} · " if chk and chk.get("score", 10) < CHECK_OK else ""
         like = "".join(f"👤 {name} {sc}/10 · " for name, (sc, _) in (s.get("likeness") or {}).items())
@@ -1240,7 +1307,7 @@ def gallery_click(proj, ids, mode, ticks, evt: gr.SelectData):
     lab = _shot_label(sb["shots"][sid])
     ticks = list(ticks or [])
     ticks = [t for t in ticks if t != lab] if lab in ticks else ticks + [lab]
-    skip = (gr.update(),) * 9
+    skip = (gr.update(),) * 15
     return (*skip, gr.update(value=ticks), _gallery(sb, set(ids) if ids else None, _ticked_ids(ticks)))
 
 
@@ -1259,8 +1326,61 @@ def _shot_fields(sb, s):
     info = (f"**Shot #{s['id'] + 1}** · {_fmt(s['start'])}–{_fmt(s['end'])} ({s['end'] - s['start']:.1f} s) · "
             f"section {s['section'] + 1} ({s['energy']}) · characters: {', '.join(s.get('characters', [])) or '-'}")
     clip = s.get("clip") if s.get("clip") and Path(s["clip"]).exists() else None
+    if s.get("colour_note"):
+        info += f" · ⚠ {s['colour_note']}"
     return (s["id"], info, s.get("description", ""), s.get("prompt", ""), s.get("preview") or str(NOT_DRAWN),
-            sbm.full_prompt(sb, s), motion.motion_prompt(s), s.get("motion_choice", "Auto"), clip)
+            sbm.full_prompt(sb, s), motion.motion_prompt(s), s.get("motion_choice", "Auto"), clip,
+            *_look_fields(s))
+
+
+def _look_fields(s):
+    """The shot's colour / change-over-time boxes and its 'after' picture."""
+    after = s.get("change_preview") if s.get("change_preview") and Path(s["change_preview"]).exists() else None
+    return (sbm.WORLDS.get(s.get("world") or "style", sbm.WORLDS["style"]), s.get("change_to", ""),
+            sbm.AFTER_WORLDS.get(s.get("change_world") or "same", sbm.AFTER_WORLDS["same"]),
+            gr.update(value=after, visible=bool(after)), bool(s.get("flow")),
+            TRANSITIONS.get(s.get("transition") or "cut", TRANSITIONS["cut"]))
+
+
+TRANSITIONS = {"cut": "Cut", "crossfade": "Dissolve", "prism": "Prism echo (70s)", "fade_in": "Fade in from black"}
+
+
+def save_shot_transition(proj, shot_id, label):
+    """How the open shot starts: cut, dissolve, prism echo or fade in."""
+    if not proj or shot_id is None or shot_id < 0:
+        return
+    key = {v: k for k, v in TRANSITIONS.items()}.get(label)
+    sb = sbm.load(proj)
+    s = sb["shots"][int(shot_id)]
+    if key and s.get("transition") != key:
+        s["transition"] = key
+        sbm.save(proj, sb)
+
+
+def save_shot_flow(proj, shot_id, on):
+    """'Flows into the next shot' for the open shot (its clip then ends on the next shot's picture)."""
+    if not proj or shot_id is None or shot_id < 0:
+        return gr.update()
+    sb = sbm.load(proj)
+    s = sb["shots"][int(shot_id)]
+    if bool(s.get("flow")) != bool(on):
+        s["flow"] = bool(on)
+        sbm.save(proj, sb)
+    return gr.update()
+
+
+def save_shot_look(proj, shot_id, world, change, change_world):
+    """Store the colour / change-over-time choices of the open shot (they show after Save & redraw)."""
+    if not proj or shot_id is None or shot_id < 0:
+        return
+    sb = sbm.load(proj)
+    s = sb["shots"][int(shot_id)]
+    key = {v: k for k, v in sbm.WORLDS.items()}.get(world, "style")
+    after = {v: k for k, v in sbm.AFTER_WORLDS.items()}.get(change_world, "same")
+    change = (change or "").strip()
+    if (s.get("world") or "style", s.get("change_to", ""), s.get("change_world") or "same") != (key, change, after):
+        s["world"], s["change_to"], s["change_world"] = key, change, after
+        sbm.save(proj, sb)
 
 
 def _save_shot_text(proj, shot_id, desc, prompt, move, choice):
@@ -1268,8 +1388,17 @@ def _save_shot_text(proj, shot_id, desc, prompt, move, choice):
         raise gr.Error("Click a shot in the storyboard first.")
     sb = sbm.load(proj)
     s = sb["shots"][int(shot_id)]
+    move = (move or "").strip()
+    old_move = (s.get("motion") or "").strip()
+    if (prompt or "").strip() != (s.get("prompt") or "").strip() and old_move and move == old_move:
+        # the picture text changed but the movement text didn't: the old movement ("the guitarist shreds
+        # the guitar") would make the video AI bring back what was taken out of the picture
+        move = ""
+        s["motion_follows_picture"] = True
+        gr.Info("The movement text was written for the old picture, so it was cleared: the video AI now "
+                "follows your new picture text. Write a new movement if you like.")
     s["description"], s["prompt"] = desc, prompt
-    s["motion"], s["motion_choice"] = (move or "").strip(), choice or "Auto"
+    s["motion"], s["motion_choice"] = move, choice or "Auto"
     sbm.save(proj, sb)
     return sb, s
 
@@ -1284,7 +1413,8 @@ def _redraw(proj, shot_id, desc, prompt, move, choice, ids, new_seed, progress):
     s = sb["shots"][int(shot_id)]
     s.pop("check", None)
     sbm.save(proj, sb)
-    return s.get("preview"), sbm.full_prompt(sb, s), _gallery(sb, set(ids) if ids else None), None
+    return (s.get("preview"), sbm.full_prompt(sb, s), _gallery(sb, set(ids) if ids else None), None,
+            _look_fields(s)[3], s.get("motion", ""))
 
 
 @stoppable
@@ -1322,12 +1452,12 @@ def make_shot_clip(proj, shot_id, desc, prompt, move, choice, ids, speed=None, p
             raise gr.Error("The video AI failed: " + failed[0])
     sb = sbm.load(proj)
     s = sb["shots"][int(shot_id)]
-    return s.get("clip"), _gallery(sb, set(ids) if ids else None), s.get("motion_choice", "Auto")
+    return s.get("clip"), _gallery(sb, set(ids) if ids else None), s.get("motion_choice", "Auto"), s.get("motion", "")
 
 
 def save_shot_motion(proj, shot_id, desc, prompt, move, choice, ids):
-    sb, _ = _save_shot_text(proj, shot_id, desc, prompt, move, choice)
-    return _gallery(sb, set(ids) if ids else None)
+    sb, s = _save_shot_text(proj, shot_id, desc, prompt, move, choice)
+    return _gallery(sb, set(ids) if ids else None), s.get("motion", "")
 
 
 # ---- changing the shot list (post-render editing; Make video then only redraws the changed parts) ----
@@ -1520,8 +1650,9 @@ def _make_video(proj, source, own_images, outputs, quality, pace, effects, grain
         elif moving:  # draft: vertical pictures only for the moving shots that need a vertical clip
             if pics in labels:
                 tr.stage(pics)
+            mv = motion.moving_ids(sb, motion_mode)
             ids = {i for i in (t_ids if t_ids is not None else {s["id"] for s in sb["shots"]})
-                   if motion.wants_motion(sb["shots"][i], motion_mode)} if need_tall else set()
+                   if i in mv} if need_tall else set()
             sb = sbm.make_finals(proj, sb, wide=False, tall=True, progress=tr, ids=ids)
         if moving:  # clips made in a draft are reused by the final (same picture seed + movement)
             jobs, _, left_out = videoplan.motion_jobs(proj, sb, a, st, limit=st["limit_secs"])
@@ -1542,7 +1673,7 @@ def _make_video(proj, source, own_images, outputs, quality, pace, effects, grain
                 if forge.upscaler_available():
                     if "Sharpening the moving clips" in labels or jobs:
                         tr.stage("Sharpening the moving clips")
-                    ids = {s["id"] for s in sb["shots"] if motion.wants_motion(s, motion_mode)}
+                    ids = motion.moving_ids(sb, motion_mode)
                     with sbm.GPU_LOCK:
                         n_hq = motion.enhance_clips(proj, sb, sbm.save, ids=ids, progress=tr)
                     if n_hq:
@@ -1551,11 +1682,20 @@ def _make_video(proj, source, own_images, outputs, quality, pace, effects, grain
                 else:
                     notes.append("Moving clips were not AI-sharpened: the Real-ESRGAN upscaler isn't installed.")
         shots = [dict(s) for s in sb["shots"]]
+        mv = motion.moving_ids(sb, motion_mode)
         for s in shots:
             if draft or not s.get("image"):
                 s["image"] = s.get("preview")
-            if not motion.wants_motion(s, motion_mode):
+                s["change_image"] = s.get("change_preview")  # change-over-time: the "after" preview
+            if s["id"] not in mv:
                 s["clip"] = s["clip_tall"] = s["clip_hq"] = s["clip_tall_hq"] = None
+        sbm.sync_keep_colour(proj, sb)
+        n_key = sbm.key_clips(sb, shots, progress=tr)
+        if n_key:
+            notes.append(f"{n_key} moving clips: only the 'keep in colour' characters kept their colour.")
+        n_change = sum(1 for s in shots if sbm.has_change(s) and (s.get("change_image") or s.get("change_image_tall")))
+        if n_change:
+            notes.append(f"{n_change} shots change over time (🌱).")
         if draft:
             notes.append("Draft uses the preview pictures for shots that don't move.")
         n_moving = sum(1 for s in shots if s.get("clip"))
@@ -1713,6 +1853,10 @@ CSS = """
 .rm-panel {background: #18181b; border: 1px solid #52525b; border-radius: 10px; padding: 10px 12px;
            box-shadow: 0 6px 24px rgba(0,0,0,.6); font-size: 13px; color: #e4e4e7; line-height: 1.35;}
 .rm-panel.idle {display: none;}
+#rm-guard-wrap {position: fixed !important; left: 14px; bottom: 14px; width: 360px; z-index: 1000;
+               padding: 0 !important; background: transparent !important; border: none !important;}
+.rm-guard .ok {color: #4ade80; font-weight: 700;}
+.rm-guard .health div {margin: 1px 0;}
 .rm-panel .t {font-weight: 700; font-size: 14px; margin-bottom: 4px;}
 .rm-panel .bar {height: 9px; background: #27272a; border-radius: 5px; overflow: hidden; margin: 3px 0 5px;}
 .rm-panel .fill {height: 100%; background: #dc2626; transition: width .8s;}
@@ -1747,7 +1891,7 @@ GRID_JS = """
   function build() {
     try { v = JSON.parse(props.value); } catch (e) { v = null; }
     if (!v || !v.pics || !v.pics.length) {
-      root.innerHTML = '<i>No character sheet yet: fill in Looks and Outfit, then click 🎨 Make character sheet.</i>';
+      root.innerHTML = '<i>No pictures yet: add pictures of your own above, or fill in Looks and Outfit and click 🎨 Make character sheet.</i>';
       return;
     }
     const n = v.pics.filter(p => p.checked).length;
@@ -1755,7 +1899,7 @@ GRID_JS = """
         <button class="all">Tick all</button><button class="none">Untick all</button>
         <span class="hint">Tick every picture where the face AND the outfit look right. Click a picture to see it big.</span></div>
       <div class="tiles">` + v.pics.map((p, i) => `<div class="tile ${p.checked ? 'on' : ''}" data-i="${i}">
-        <img src="${p.url}" loading="lazy"><label><input type="checkbox" ${p.checked ? 'checked' : ''}> ${p.kind}</label></div>`).join('')
+        <img src="${p.url}" loading="lazy"><label><input type="checkbox" ${p.checked ? 'checked' : ''}> ${p.own ? 'yours · ' : ''}${p.kind}</label></div>`).join('')
       + `</div><div class="big" style="display:none"><img></div>`;
     root.querySelectorAll('.tile').forEach(t => {
       const i = +t.dataset.i;
@@ -1974,6 +2118,17 @@ with gr.Blocks(title="Riffmaker") as demo:
                                       "art style. One model per video, so faces stay the same.")
             pace = gr.Slider(0.5, 2.0, value=1.0, step=0.1, label="Editing pace",
                              info="Lower = fewer, longer shots. Higher = more shots, faster cuts.")
+        with gr.Row():
+            flow_cb = gr.Checkbox(label="🎞 Flowing scenes (one continuous film instead of shot after shot)",
+                                  value=False,
+                                  info="The story AI tells the video in scenes. Inside a scene each moving clip "
+                                       "ends exactly on the next shot's picture, so the camera keeps rolling "
+                                       "without a cut; cuts only between scenes. Used when the storyboard is "
+                                       "written. Every shot in a scene gets a moving clip (more time in step 4).")
+            safe_cb = gr.Checkbox(label="YouTube-safe pictures", value=False,
+                                  info="Ticked: the picture AI and the story AI avoid nudity. Unticked (default): "
+                                       "nothing pushes them to cover characters up; outfits come out as you "
+                                       "describe them. Check the pictures yourself before you upload.")
         pic_ai_md = gr.Markdown(pictureai.explain(pictureai.AUTO, sbm.FROM_REFS))
         with gr.Row(visible=False) as mismatch_row:
             mismatch_md = gr.Markdown()
@@ -1984,6 +2139,7 @@ with gr.Blocks(title="Riffmaker") as demo:
             char_inputs = []
             char_parts = []
             pack_parts = []
+            keep_cbs = []
 
             def pic_strip(label):
                 """Picture strip + 'Add pictures' (click it again to add more) + 'Clear'."""
@@ -1993,16 +2149,17 @@ with gr.Blocks(title="Riffmaker") as demo:
                     add = gr.UploadButton("➕ Add pictures", file_count="multiple", file_types=["image"],
                                           size="sm")
                     clr = gr.Button("Clear", size="sm")
-                add.upload(add_pictures, [add, gal], gal)
-                clr.click(lambda: [], None, gal)
+                gal.user_changed = [add.upload(add_pictures, [add, gal], gal), clr.click(lambda: [], None, gal)]
                 return gal
 
             with gr.Tab("Characters"):
                 gr.Markdown("Up to 3 characters. Give each a name, Looks and Outfit, and 1–3 pictures if you have them "
-                            "(a cover, a drawing…; face clearly visible helps).\n\n"
+                            "(a cover, a drawing…). Best: a face close-up AND a full-body picture: the sheet "
+                            "takes the face from the close-up and the outfit from the full-body one.\n\n"
                             "**Keep characters the same in every shot:** 1) **🎨 Make character sheet** (18 pictures: "
                             "poses, angles, close-ups, about 5 minutes). 2) **Tick every picture** where the face AND "
-                            "the outfit are right. 3) With 8 or more ticked: **🧠 Train character LoRA** "
+                            "the outfit are right. Your own pictures appear there too (marked *yours*): tick them to train on "
+                            "them as well (small ones are enlarged sharply first). 3) With 8 or more ticked: **🧠 Train character LoRA** "
                             "(about 25 minutes): the picture AI then really knows this character.")
                 for k in range(N_CHARS):
                     with gr.Row():
@@ -2015,6 +2172,12 @@ with gr.Blocks(title="Riffmaker") as demo:
                             p = gr.Textbox(label="What they do in the video (optional)",
                                            placeholder="e.g. sings and growls into a microphone / plays a "
                                                        "flying-V guitar / plays drums / dances")
+                            keep_cb = gr.Checkbox(label="🎨 Keep in colour when the world is grey", value=False,
+                                                  info="In black & white art styles and 'Grey world' shots this "
+                                                       "character stays in colour, everything else turns grey. "
+                                                       "Tick it BEFORE making the character sheet.")
+                            keep_cbs.append(keep_cb)
+                            keep_cb.input(set_keep_colour, [project, gr.State(k), keep_cb], None)
                         with gr.Column(scale=3):
                             f = pic_strip("Pictures (optional)")
                     char_inputs += [n, d, o, p, f]
@@ -2134,6 +2297,19 @@ with gr.Blocks(title="Riffmaker") as demo:
                 shot_info = gr.Markdown("*Click a shot above to edit it.*")
                 shot_desc = gr.Textbox(label="What happens", lines=2)
                 shot_prompt = gr.Textbox(label="Picture instructions (for the image AI)", lines=3)
+                with gr.Accordion("🎨 Colour and 🌱 change over time", open=False):
+                    gr.Markdown("**Grey world**: the shot turns grey, only characters with **🎨 Keep in colour** "
+                                "(step 2) keep their colour. **Change over time**: the picture slowly turns into "
+                                "a second version during the shot (a burning tree that grows blossoms, grey land "
+                                "turning green). Same place, same framing; it spreads in patches. Such shots "
+                                "don't get a moving clip. Click **Save & redraw** to see the result.")
+                    shot_world = gr.Dropdown(list(sbm.WORLDS.values()), value=sbm.WORLDS["style"],
+                                             label="Colour of this shot")
+                    shot_change = gr.Textbox(label="During the shot it changes into… (empty = no change)", lines=2,
+                                             placeholder="e.g. the same tree, fire gone, covered in fresh green "
+                                                         "leaves and pink blossoms, soft morning light")
+                    shot_change_world = gr.Dropdown(list(sbm.AFTER_WORLDS.values()),
+                                                    value=sbm.AFTER_WORLDS["same"], label="Colour after the change")
                 with gr.Row():
                     redraw_btn = gr.Button("Save & redraw", variant="primary")
                     another_btn = gr.Button("Try another version")
@@ -2153,6 +2329,14 @@ with gr.Blocks(title="Riffmaker") as demo:
                                              info="Auto = depends on the choice in step 4.", scale=2)
                     motion_save_btn = gr.Button("Save", scale=1)
                     clip_btn = gr.Button("🎬 Make moving clip (a few minutes)", scale=2)
+                with gr.Row():
+                    shot_trans = gr.Dropdown(list(TRANSITIONS.values()), value=TRANSITIONS["cut"],
+                                             label="How this shot starts",
+                                             info="Prism echo = the 70s prism lens: the shot arrives as a fan of "
+                                                  "fading copies. Use it on a few big moments.")
+                    shot_flow = gr.Checkbox(label="➡ Flows into the next shot (no cut)", value=False,
+                                            info="Its moving clip ends exactly on the next shot's picture. Untick "
+                                                 "for a normal cut. Takes effect when the clip is (re)made.")
                 with gr.Accordion("✂ Change the shot list (own picture, swap, split, remove)", open=False):
                     gr.Markdown("Also after the video is made: **Make video** then only redraws the parts of the "
                                 "video that changed (a minute or two instead of the whole song).")
@@ -2166,6 +2350,7 @@ with gr.Blocks(title="Riffmaker") as demo:
                         swap_btn = gr.Button("⇄ Swap the two shots", size="sm", scale=1)
             with gr.Column(scale=2):
                 shot_img = gr.Image(label="Preview", interactive=False)
+                shot_after_img = gr.Image(label="🌱 After the change", interactive=False)
                 shot_clip = gr.Video(label="Moving clip", interactive=False, autoplay=True, loop=True)
         with gr.Row():
             sec_dd = gr.Dropdown([], label="Rewrite a whole part", scale=2)
@@ -2268,6 +2453,10 @@ with gr.Blocks(title="Riffmaker") as demo:
     panel = gr.HTML(panel_html(), elem_id="rm-panel-wrap")
     timer = gr.Timer(1.0)
     timer.tick(panel_html, None, panel, show_progress="hidden", concurrency_limit=None, queue=False)
+    # the overnight guard's own panel (bottom left), only while a long job runs
+    guard_panel = gr.HTML(watchdog.panel_html(), elem_id="rm-guard-wrap")
+    gr.Timer(2.0).tick(watchdog.panel_html, None, guard_panel, show_progress="hidden",
+                       concurrency_limit=None, queue=False)
 
     long_events = []
     mismatch_outs = [mismatch_row, mismatch_md, switch_btn]
@@ -2290,14 +2479,17 @@ with gr.Blocks(title="Riffmaker") as demo:
         long_events.append(train_btn.click(train_char_lora, [project, slot, more_cb], [lora_md, *mismatch_outs]))
         unlora_btn.click(remove_char_lora, [project, slot], [lora_md])
         grid.click(lambda pr, k: _lora_md(pr, int(k) + 1), [project, slot], [lora_md])
+        for ev in f.user_changed:
+            ev.then(own_pictures_changed, [project, slot, f], [grid, lora_md])
     for (slot, n, d, o, p, f, grid, lora_md, pack_btn, pack_lora, load_pack, pack_file) in pack_parts:
         pack_btn.click(save_char_pack, [project, slot, n, d, o, p, f, pack_lora], [pack_file])
         load_pack.upload(load_char_pack, [project, slot, load_pack],
-                         [n, d, o, p, f, grid, lora_md, pack_file, *mismatch_outs])
+                         [n, d, o, p, f, grid, lora_md, pack_file, *mismatch_outs]
+                         ).then(_keep_values, [project], keep_cbs)
     open_btn.click(open_project, [projects_dd],
                    [summary, plot, sections, project, *sb_outs, *ly_outs, idea, *char_restore, *iv_outs,
                     *settings_comps, cont_row, cont_md, art_style, pic_ai, pic_ai_md, pic_ai3, pic_ai3_md,
-                    *mismatch_outs])
+                    *mismatch_outs]).then(_keep_values, [project], keep_cbs)
     load_lyrics_btn.click(load_lyrics, [project, lyrics_file, lyrics_text], ly_outs)
     long_events.append(sync_btn.click(sync_lyrics, [project, lyrics_file, lyrics_text, lyrics_lang], ly_outs))
     tap.click(reload_lyrics, [project], ly_outs)
@@ -2331,19 +2523,29 @@ with gr.Blocks(title="Riffmaker") as demo:
     long_events.append(redraw_ticked_btn.click(redraw_ticked, [project, ticks, part_view], sb_outs))
     gallery.select(gallery_click, [project, gal_ids, click_mode, ticks],
                    [shot_id, shot_info, shot_desc, shot_prompt, shot_img, full_prompt_md, shot_motion, motion_choice,
-                    shot_clip, ticks, gallery])
+                    shot_clip, shot_world, shot_change, shot_change_world, shot_after_img, shot_flow,
+                    shot_trans, ticks, gallery])
     ticks.input(show_ticks, [project, gal_ids, ticks], [gallery])
     click_mode.input(lambda m: gr.update(open=True) if m == CLICK_TICKS else gr.update(), [click_mode], [redraw_acc])
     thumb_size.input(lambda v: gr.update(columns=3 if v == "Big" else 5), [thumb_size], [gallery])
-    long_events.append(redraw_btn.click(save_and_redraw, shot_fields, [shot_img, full_prompt_md, gallery, shot_clip]))
-    long_events.append(another_btn.click(another_version, shot_fields,
-                                         [shot_img, full_prompt_md, gallery, shot_clip]))
-    motion_save_btn.click(save_shot_motion, shot_fields, [gallery])
+    look_ins = [project, shot_id, shot_world, shot_change, shot_change_world]
+    shot_world.input(save_shot_look, look_ins, None)
+    shot_flow.input(save_shot_flow, [project, shot_id, shot_flow], None)
+    shot_trans.input(save_shot_transition, [project, shot_id, shot_trans], None)
+    shot_change_world.input(save_shot_look, look_ins, None)
+    shot_change.blur(save_shot_look, look_ins, None)
+    shot_change.submit(save_shot_look, look_ins, None)
+    redraw_outs = [shot_img, full_prompt_md, gallery, shot_clip, shot_after_img, shot_motion]
+    long_events.append(redraw_btn.click(save_shot_look, look_ins, None, queue=False)
+                       .then(save_and_redraw, shot_fields, redraw_outs))
+    long_events.append(another_btn.click(save_shot_look, look_ins, None, queue=False)
+                       .then(another_version, shot_fields, redraw_outs))
+    motion_save_btn.click(save_shot_motion, shot_fields, [gallery, shot_motion])
     long_events.append(clip_btn.click(make_shot_clip, [*shot_fields, motion_speed],
-                                      [shot_clip, gallery, motion_choice]))
+                                      [shot_clip, gallery, motion_choice, shot_motion]))
     long_events.append(sec_btn.click(rewrite_section, [project, sec_dd, sec_notes], sb_outs))
     shot_outs = [shot_id, shot_info, shot_desc, shot_prompt, shot_img, full_prompt_md, shot_motion, motion_choice,
-                 shot_clip]
+                 shot_clip, shot_world, shot_change, shot_change_world, shot_after_img, shot_flow, shot_trans]
     own_pic_btn.upload(own_picture_for_shot, [project, shot_id, part_view, own_pic_btn], [*sb_outs, *shot_outs])
     swap_btn.click(swap_shot, [project, shot_id, part_view, swap_no], [*sb_outs, *shot_outs])
     split_btn.click(split_shot, [project, shot_id, part_view], [*sb_outs, *shot_outs])
@@ -2353,6 +2555,11 @@ with gr.Blocks(title="Riffmaker") as demo:
     for comp in est_inputs[1:]:
         comp.change(video_estimate, est_inputs, [motion_est])
     project.change(video_estimate, est_inputs, [motion_est])
+    project.change(_keep_values, [project], keep_cbs)
+    project.change(lambda p: pictureai.youtube_safe(p) if p else False, [project], safe_cb)
+    safe_cb.input(set_youtube_safe, [project, safe_cb], None)
+    project.change(lambda p: pictureai.flowing(p) if p else False, [project], flow_cb)
+    flow_cb.input(set_flowing, [project, flow_cb], None)
     best_btn.click(pick_best, [project, ready_by, source, outputs, quality, short_len, short_start, motion_mode,
                                motion_speed, film_dd, atmo_dd, facefix_cb], [quality, motion_speed, motion_limit])
     video_inputs = [project, source, own_images, outputs, quality, pace, effects, grain, grade, short_len,
@@ -2370,7 +2577,10 @@ with gr.Blocks(title="Riffmaker") as demo:
 
     upd_outs = [upd_md, upd_rm, upd_parts, upd_parts_btn]
     demo.load(_update_view, None, upd_outs)
-    demo.load(night_report_view, None, [report_box, report_md])
+    report_seen = gr.State("")
+    demo.load(night_report_poll, report_seen, [report_box, report_md, report_seen])
+    gr.Timer(20.0).tick(night_report_poll, report_seen, [report_box, report_md, report_seen],
+                        show_progress="hidden", queue=False)
     report_ok.click(night_report_ok, None, [report_box])
     upd_check.click(lambda: _update_view(True), None, upd_outs)
     upd_rm.click(update_riffmaker, None, [upd_md, upd_rm])

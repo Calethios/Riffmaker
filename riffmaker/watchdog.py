@@ -225,6 +225,71 @@ def _check_stuck():
         _s["hard"] = f"The job was stuck ({desc}) and didn't react"
 
 
+def _helper_alive():
+    """Is the small helper outside Riffmaker running? (cached 30 s: it only changes on a restart)"""
+    c = _s.setdefault("helper", {"t": 0, "ok": None})
+    if time.time() - c["t"] > 30:
+        gp = guard.state(_port).get("guard_pid") if _port else None
+        c.update(t=time.time(), ok=guard.alive(gp) if gp else None)
+    return c["ok"]
+
+
+def panel_html():
+    """The live guard panel (bottom left): only shown while a long job runs."""
+    import html
+    info = jobstatus.progress_info()
+    if _port is None or not _s["job"] or not info:
+        return '<div class="rm-panel rm-guard idle"></div>'
+    title, stage, desc, since, per_unit = info
+    limit = max(NO_PROGRESS, 4 * per_unit)
+    h = jobstatus.health()
+    temp, free = h.get("gpu_temp"), h.get("disk_free", 99)
+    st = guard.state(_port)
+    rep = guard.read(_files()["night_report"]) or {}
+    events = rep.get("events", [])
+    hold = stopper.holding()
+    helper = _helper_alive()
+    ok, warn = '<span class="ok">✓</span>', '<span class="warn">⚠</span>'
+
+    if _s["hard"]:
+        head = f'{warn} <b>Restarting Riffmaker</b>: the stuck part didn\'t react.'
+    elif _s["stuck"]:
+        head = f'{warn} <b>No progress for {int(since // 60)} min</b>: the stuck part is being started again.'
+    elif hold:
+        head = f'⏸ <b>Waiting</b>: {html.escape(hold)}.'
+    elif events:
+        head = f'{ok} <b>Going fine now</b> (the guard stepped in {len(events)}× this job, see below).'
+    else:
+        head = f'{ok} <b>All fine</b>: nothing to do so far.'
+
+    rows = [
+        (since < limit * 0.5, f"Work moving: last progress {jobstatus.fmt(since)} ago "
+                              f"(counts as stuck after {int(limit // 60)} min)"),
+        (helper is not False, "Helper outside Riffmaker: " + ("running" if helper else
+                              "not running (it can't restart a frozen Riffmaker)" if helper is False else "checking…")),
+    ]
+    if temp:
+        rows.append((temp < HOT - 5, f"Graphics card: {temp} °C (waits at {HOT} °C)"))
+    rows.append((free >= DISK_LOW * 3, f"Disk: {free:.0f} GB free (waits below {DISK_LOW:.0f} GB)"))
+    used = st.get("streak", 0)
+    rows.append((used == 0, f"Restarts: {used} of {guard.MAX_RESTARTS} used"))
+    skip = st.get("skip", [])
+    if skip:
+        rows.append((False, f"Skipped because stuck twice: {len(skip)} (named in the report)"))
+
+    out = ['<div class="rm-panel rm-guard">', '<div class="t">🛡 Overnight guard — watching</div>',
+           f'<div class="do">{head}</div>', '<div class="health">']
+    out += [f'<div>{ok if good else warn} {html.escape(text)}</div>' for good, text in rows]
+    out.append('</div>')
+    if events:
+        out.append('<div class="st">')
+        out += [f'<div>{time.strftime("%H:%M", time.localtime(e["t"]))} {html.escape(e["text"])}</div>'
+                for e in events[-4:]]
+        out.append('</div>')
+    out.append('<div class="muted">The full report appears at the top of the page when the job ends.</div></div>')
+    return "".join(out)
+
+
 def _loop():
     while True:
         try:

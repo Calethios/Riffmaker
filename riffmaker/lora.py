@@ -11,6 +11,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from PIL import Image
+
 from . import characters as chars
 from . import childkill, forge, jobstatus, llm, pictureai, stopper
 
@@ -69,6 +71,45 @@ def _kill():
 stopper.on_stop(_kill)
 
 
+MIN_SIDE = 1024  # the trainer learns at 1024: smaller own pictures are enlarged first, so it doesn't learn blur
+
+
+def _small_own(pics):
+    out = []
+    for p in pics:
+        if chars.is_own(p):
+            try:
+                with Image.open(p) as im:
+                    if min(im.size) < MIN_SIDE:
+                        out.append(p)
+            except OSError:
+                pass
+    return out
+
+
+def _enlarge(pics, progress=None):
+    """{picture: enlarged PIL image}. Real-ESRGAN through Forge (sharp), or plain resizing when that fails."""
+    ims = {p: Image.open(p).convert("RGB") for p in pics}
+    out = {}
+    try:
+        if progress:
+            progress(0, desc=f"Enlarging {len(pics)} small picture(s) of your own sharply")
+        if forge.upscaler_available():
+            if not forge.is_running():
+                forge.start()
+            for p, im in ims.items():
+                scale = min(4.0, MIN_SIDE / min(im.size))
+                out[p] = forge.upscale([im], scale)[0]
+    except Exception:
+        out = {}
+    for p, im in ims.items():
+        im = out.get(p, im)  # very small pictures: the AI enlarges at most 4x, plain resizing does the rest
+        if min(im.size) < MIN_SIDE:
+            f = MIN_SIDE / min(im.size)
+            out[p] = im.resize((round(im.width * f), round(im.height * f)), Image.LANCZOS)
+    return out
+
+
 def train(project, slot, progress=None, more=False):
     """Trains the LoRA for character `slot` on its approved pictures. Caller holds storyboard.GPU_LOCK.
     more = "Train more": 1.5x the steps and twice the detail (network size), then a test sheet.
@@ -89,9 +130,15 @@ def train(project, slot, progress=None, more=False):
     shutil.rmtree(work, ignore_errors=True)
     img_dir = work / "img" / f"1_{trigger}"
     img_dir.mkdir(parents=True)
+    small = _small_own(pics)
+    big = _enlarge(small, progress) if small else {}
     for i, p in enumerate(pics):
-        dst = img_dir / f"{i:02d}{Path(p).suffix}"
-        shutil.copy(p, dst)
+        if p in big:
+            dst = img_dir / f"{i:02d}.png"
+            big[p].save(dst)
+        else:
+            dst = img_dir / f"{i:02d}{Path(p).suffix}"
+            shutil.copy(p, dst)
         words = chars.pose_words(p)
         bg = next((b for (pw, _, _, _, b) in chars.POSES if pw == words), "")
         dst.with_suffix(".txt").write_text(", ".join(x for x in [trigger, words, bg.split(",")[0]] if x))
@@ -177,12 +224,15 @@ def train(project, slot, progress=None, more=False):
 def test_sheet(project, slot, progress=None):
     """Draws the character with its new LoRA in 6 new poses/places and scores how alike each one is.
     Caller holds storyboard.GPU_LOCK. Saves lora["test"] = [{"path", "score", "diff"}]."""
-    from .storyboard import _ensure_forge, ART_STYLES, is_mono
+    from .storyboard import _ensure_forge, ART_STYLES, is_mono, colour_words
     project = Path(project)
     c = chars.get(project, slot)
     L = c["lora"]
     style = pictureai.project_art_style(project)
     words = ART_STYLES.get(style) or "highly detailed"
+    mono = is_mono(style) and not c.get("keep_colour")  # 'keep in colour' characters: colour test pictures
+    if not mono:
+        words = colour_words(words)
     forge.refresh_loras()
     model = _ensure_forge(progress, project, style)
     forge.refresh_loras()
@@ -196,7 +246,7 @@ def test_sheet(project, slot, progress=None):
         if (c.get("outfit") or "").strip():
             parts.append(f"({c['outfit'].strip()}:1.15)")
         parts += [bg, words, "highly detailed, sharp focus", f"<lora:{L['name']}:{L.get('weight', 0.85)}>"]
-        img, _ = forge.txt2img(", ".join(parts), *size, seed=seed + n, model_title=model, mono=is_mono(style))
+        img, _ = forge.txt2img(", ".join(parts), *size, seed=seed + n, model_title=model, mono=mono)
         p = project / "characters" / str(slot) / f"lora_test_{n}.png"
         img.save(p)
         test.append({"path": str(p), "score": None, "diff": ""})

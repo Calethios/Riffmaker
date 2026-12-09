@@ -140,6 +140,11 @@ def make_clip(j, n, total):
     unload_complete_models()
     load_model_as_complete(vae, target_device=gpu)
     start_latent = vae_encode(pt, vae)
+    end_latent = None
+    if j.get("end_image"):  # flowing scenes: the clip ends exactly on the next shot's picture
+        end = np.array(Image.open(j["end_image"]).convert("RGB"))
+        end = resize_and_center_crop(end, target_width=width, target_height=height)
+        end_latent = vae_encode((torch.from_numpy(end).float() / 127.5 - 1).permute(2, 0, 1)[None, :, None], vae)
     load_model_as_complete(image_encoder, target_device=gpu)
     img_hidden = hf_clip_vision_encode(img, feature_extractor, image_encoder).last_hidden_state
 
@@ -164,6 +169,8 @@ def make_clip(j, n, total):
         pre_i, _blank, lat_i, post_i, i2x, i4x = idx.split([1, pad_size, WINDOW, 1, 2, 16], dim=1)
         clean_i = torch.cat([pre_i, post_i], dim=1)
         post, c2x, c4x = history[:, :, :1 + 2 + 16, :, :].split([1, 2, 16], dim=2)
+        if si == 0 and end_latent is not None:
+            post = end_latent.to(history)  # the first window made is the END of the clip: anchor it there
         clean = torch.cat([start_latent.to(history), post], dim=2)
 
         unload_complete_models()

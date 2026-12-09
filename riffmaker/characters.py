@@ -11,6 +11,8 @@ import json
 import random
 from pathlib import Path
 
+from PIL import Image
+
 from . import forge, stopper
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -74,8 +76,43 @@ def label(c):
     return looks or "a figure"
 
 
+IMG_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+OWN_WORDS = {"face": "close-up portrait of the face", "medium": "medium shot, upper body", "full": "full body shot"}
+_kind_cache = {}
+
+
+def is_own(picture):
+    """A picture the band added themselves (kept in <project>/refs/character_N/), not one from the sheet."""
+    p = Path(picture)
+    return p.parent.parent.name == "refs" and p.parent.name.startswith("character_")
+
+
+def own_pictures(project, slot):
+    """The band's own pictures of this character: the ones in the picture strip (or, for projects from before
+    this was remembered, every picture in the character's refs folder)."""
+    c = get(project, slot)
+    if "own" in c:
+        return [p for p in c["own"] if Path(p).exists()]
+    d = Path(project) / "refs" / f"character_{slot}"
+    return sorted(str(p) for p in d.iterdir() if p.suffix.lower() in IMG_EXT) if d.is_dir() else []
+
+
+def own_kind(picture):
+    """face / medium / full for one of the band's own pictures, from how big the face is."""
+    try:
+        key = (str(Path(picture).resolve()), Path(picture).stat().st_mtime)
+    except OSError:
+        return "full"
+    if key not in _kind_cache:
+        share = _face_share(picture)
+        _kind_cache[key] = "face" if share >= 0.3 else "medium" if share >= 0.17 else "full"
+    return _kind_cache[key]
+
+
 def pose_of(picture):
     """(pose number or None, kind) from a sheet picture's file name (old 6-picture sheets too)."""
+    if is_own(picture):
+        return None, own_kind(picture)
     parts = Path(picture).stem.replace("approved_", "").split("_")
     if parts[-1] in ("full", "medium", "face", "wide"):
         return int(parts[-2]), parts[-1]
@@ -87,7 +124,9 @@ def pose_of(picture):
 
 
 def pose_words(picture):
-    n, _ = pose_of(picture)
+    n, kind = pose_of(picture)
+    if is_own(picture):
+        return OWN_WORDS.get(kind, "")
     return POSES[n][0] if n is not None and n < len(POSES) else ""
 
 
@@ -101,31 +140,65 @@ def sheet_prompt(c, pose, art_style_words, background=SHEET_BG):
     return ", ".join(p for p in parts if p)
 
 
+def _face_share(picture):
+    """How much of the picture's height the biggest face takes (0 = no face found). A face close-up is ~0.4+,
+    a full-body picture ~0.1."""
+    from . import facefix
+    try:
+        im = Image.open(picture).convert("RGB")
+        im.thumbnail((1024, 1024))
+        boxes = facefix.detect(im, min_size=12) if facefix.available() else []
+        if boxes:
+            return (boxes[0][3] - boxes[0][1]) / im.height
+        return 0.5 if im.height < 1.3 * im.width else 0.0  # no face found: guess from the shape
+    except Exception:
+        return 0.5
+
+
+def pick_face_and_body(pictures):
+    """The band's pictures of a character: the one that shows the face best (for close poses) and the one that
+    shows the most of the body and outfit (for all other poses), whatever order they were added in."""
+    pics = [p for p in pictures or [] if p and Path(p).exists()]
+    if len(pics) < 2:
+        return (pics[0], pics[0]) if pics else (None, None)
+    shares = {p: _face_share(p) for p in pics}
+    # among pictures that are about as good, the one added first (the band's own order: usually the front view)
+    top = max(shares.values())
+    face = next(p for p in pics if shares[p] >= top - 0.15)
+    low = min(shares.values())
+    body = next(p for p in pics if shares[p] <= low + 0.03)  # smallest face = most of the body (outfit) in view
+    return face, body
+
+
 def make_sheet(project, slot, c, art_style_words=None, progress=None, art_style=None):
     """Draws one picture per pose. c = {"name","looks","outfit","performs","images":[the user's pictures]}.
     Keeps earlier approved pictures (they stay first in the sheet); replaces the unapproved ones."""
-    from .storyboard import GPU_LOCK, _ensure_forge, is_mono
+    from .storyboard import GPU_LOCK, _ensure_forge, is_mono, colour_words
     from . import pictureai
     project = Path(project)
     d = project / "characters" / str(slot)
     d.mkdir(parents=True, exist_ok=True)
     seed = random.randint(1, 2**31 - 1)
     user_pics = c.get("images") or []
+    face_pic, body_pic = pick_face_and_body(user_pics)
     old = get(project, slot)
     keep = [p for p in old.get("approved", []) if Path(p).exists()]
     out = []
     with GPU_LOCK:
         model = _ensure_forge(progress, project, art_style)
         model_key = pictureai.for_project(project, art_style)
-        mono = is_mono(art_style)
+        # a 'keep in colour' character is drawn in colour, also in a black & white art style
+        mono = is_mono(art_style) and not old.get("keep_colour")
+        if not mono and is_mono(art_style):
+            art_style_words = colour_words(art_style_words)
         for n, (pose, size, face, kind, bg) in enumerate(POSES):
             stopper.check()
             if progress:
                 progress(n / len(POSES), desc=f"{c.get('name') or 'Character'}: picture {n + 1}/{len(POSES)}")
             refs = []
             if user_pics:
-                # the user's first picture: face on close poses; overall look (outfit, colors) on the others
-                refs.append((user_pics[0], "face", 0.6) if face else (user_pics[0], "look", 0.45, 0.2))
+                # the user's face picture on close poses; their full-body picture (outfit, colours) on the others
+                refs.append((face_pic, "face", 0.6) if face else (body_pic, "look", 0.45, 0.2))
             elif keep:  # no own pictures: the approved pictures keep a new sheet on the same person
                 ref = best_face(keep) if face else best_full_body(keep)
                 refs.append((ref, "face", 0.55) if face else (ref, "look", 0.4, 0.2))

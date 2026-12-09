@@ -96,7 +96,8 @@ def plan(project, sb, a, st, with_clips=True):
         n_pics += sum(1 for s in sb["shots"] if s["id"] in t_ids
                       and (not s.get("image_tall") or (enhance and not s.get("image_tall_hq"))))
     elif moving:
-        n_pics = sum(1 for s in sb["shots"] if s["id"] in t_ids and motion.wants_motion(s, st["motion_mode"])
+        mv = motion.moving_ids(sb, st["motion_mode"])
+        n_pics = sum(1 for s in sb["shots"] if s["id"] in t_ids and s["id"] in mv
                      and not s.get("image_tall"))
     if n_pics:
         n_faces = sum(1 for s in sb["shots"] if s.get("characters")) / max(len(sb["shots"]), 1)
@@ -109,7 +110,7 @@ def plan(project, sb, a, st, with_clips=True):
     # 2. moving clips
     jobs, cap, left_out, n_move = [], motion.MAX_CLIP, 0, 0
     if moving and with_clips:
-        n_move = sum(1 for s in sb["shots"] if motion.wants_motion(s, st["motion_mode"]))
+        n_move = len(motion.moving_ids(sb, st["motion_mode"]))
         sbc = json.loads(json.dumps(sb))
         for s in sbc["shots"]:  # pictures not drawn yet: plan as if they were
             s["image_tall"] = s.get("image_tall") or s.get("preview")
@@ -123,8 +124,9 @@ def plan(project, sb, a, st, with_clips=True):
     # 3. sharpening the clips (Enhance)
     if moving and enhance:
         frames = sum(j["seconds"] * 30 for j in jobs)
+        mv = motion.moving_ids(sb, st["motion_mode"])
         for s in sb["shots"]:
-            if not motion.wants_motion(s, st["motion_mode"]):
+            if s["id"] not in mv:
                 continue
             for k in ("clip", "clip_tall"):
                 if s.get(k) and not s.get(k + "_hq") and not any(j["id"] == f"{s['id']}|{'wide' if k == 'clip' else 'tall'}"

@@ -225,6 +225,7 @@ CLIP_FPS = 30  # FramePack clips are 30 fps
 GRADES = {
     "Doom (dark, cold, desaturated)": dict(color=0.65, contrast=1.18, brightness=0.88, tint=(0.95, 1.0, 1.08)),
     "Proto (warm 70s film)": dict(color=0.85, contrast=1.08, brightness=0.95, tint=(1.10, 1.0, 0.85)),
+    "70s music video (warm, soft colour)": dict(color=0.95, contrast=0.96, brightness=1.0, tint=(1.07, 1.0, 0.88)),
     "Hellfire (red, high contrast)": dict(color=0.9, contrast=1.3, brightness=0.9, tint=(1.18, 0.92, 0.85)),
     "None": None,
 }
@@ -304,6 +305,36 @@ class Renderer:
         self._black = Image.new("RGB", (width, height), (0, 0, 0))
         self._white = Image.new("RGB", (width, height), (255, 255, 255))
 
+    def _prism(self, prev, img, u):
+        """Prism echo: copies of the new picture fanned out sideways, fading and closing in on it."""
+        e = _ease(u)
+        out = Image.blend(prev, img, e)
+        spread = (1 - e) * 0.14 * self.W
+        for k in (-2, -1, 1, 2):
+            dx = k * spread / 2
+            echo = img.transform(img.size, Image.AFFINE, (1, 0, -dx, 0, 1, 0), Image.BILINEAR)
+            w = (1 - e) * 0.55 / abs(k)
+            out = ImageChops.screen(out, echo.point(lambda v, w=w: int(v * w)))
+        return out
+
+    # ---------- flowing scenes ----------
+    def _flow_out(self, k):
+        """Shot k's clip runs into the next shot's picture (made with the next picture as its end)."""
+        if not (0 <= k < len(self.shots) - 1) or not self.shots[k].get("flow"):
+            return False
+        p = self._clip_path(self.shots[k])
+        return bool(p) and "_flow" in Path(p).name
+
+    def _flow_ids(self):
+        if getattr(self, "_fl", None) is None:
+            out, inn = set(), set()
+            for k in range(len(self.shots)):
+                if self._flow_out(k):
+                    out.add(self.shots[k].get("id", k))
+                    inn.add(self.shots[k + 1].get("id", k + 1))
+            self._fl = (out, inn)
+        return self._fl
+
     # ---------- preparation ----------
     def _make_vignette(self):
         yy, xx = np.mgrid[0:self.H, 0:self.W].astype(np.float32)
@@ -325,6 +356,44 @@ class Renderer:
     def _source(self, shot):
         tall = self.H > self.W
         picture = (shot.get("image_tall") if tall else None) or shot.get("image")
+        return self._fit(picture, shot)
+
+    def _change_source(self, shot):
+        """The picture a change-over-time shot turns into (None: no change). It must match the picture used
+        for the shot itself (the 9:16 one has its own layout)."""
+        if not (shot.get("change_to") or "").strip():
+            return None
+        tall = self.H > self.W
+        after = shot.get("change_image_tall") if (tall and shot.get("image_tall")) else shot.get("change_image")
+        return self._fit(after, shot) if after and os.path.exists(after) else None
+
+    def _change_alpha(self, shot, t):
+        """How far the change has spread at time t: 0..1 per pixel. It grows in organic patches over the shot."""
+        dur = max(shot["end"] - shot["start"], 0.01)
+        u = (t - shot["start"]) / dur
+        p = _ease(min(max((u - 0.12) / 0.7, 0.0), 1.0))
+        if p <= 0:
+            return None
+        if p >= 1:
+            return 1.0
+        key = ("change", shot["start"], shot.get("seed", 0), self.W, self.H)
+        field = self._cache.get(key)
+        if field is None:
+            rng = np.random.default_rng(int(shot.get("seed", 0)) % (2**32))
+            w, h = (160, 90) if self.W >= self.H else (90, 160)
+            def layer(n):
+                g = rng.random((max(2, h * n // 160), max(2, w * n // 160))).astype(np.float32)
+                return np.asarray(Image.fromarray(g, "F").resize((w, h), Image.BICUBIC))
+            f = 0.65 * layer(6) + 0.25 * layer(16) + 0.10 * layer(48)
+            ranks = np.empty(f.size, np.float32)
+            ranks[np.argsort(f, axis=None)] = np.linspace(0, 1, f.size, dtype=np.float32)  # even spread
+            field = np.asarray(Image.fromarray(ranks.reshape(h, w), "F").resize((self.W, self.H), Image.BICUBIC))
+            self._cache[key] = field
+        edge = 0.18
+        a = np.clip((p * (1 + edge) - field) / edge, 0, 1)
+        return Image.fromarray((a * 255).astype(np.uint8), "L")
+
+    def _fit(self, picture, shot):
         key = picture or f"__placeholder_{shot['section_label']}"
         if key in self._cache:
             return self._cache[key]
@@ -390,7 +459,12 @@ class Renderer:
         dur = max(shot["end"] - shot["start"], 0.01)
         since = min(max(t - shot["start"], 0.0), dur)
         clip_len = n / CLIP_FPS
-        if dur <= clip_len + 0.05:
+        fl_out, fl_in = self._flow_ids()
+        sid = shot.get("id")
+        flowing = sid in fl_out or sid in fl_in
+        if sid in fl_out:
+            pos = since / dur * (n - 1)     # flowing: the whole clip exactly over the shot, ending on the next one
+        elif dur <= clip_len + 0.05:
             pos = since * CLIP_FPS          # real speed
         elif dur <= clip_len * 2:
             pos = since / dur * (n - 1)     # a bit longer shot: the clip plays in slow motion to fill it
@@ -409,7 +483,8 @@ class Renderer:
         aspect = self.W / self.H
         bw, bh = (fh * aspect, fh) if fw / fh > aspect else (fw, fw / aspect)
         # the clip moves by itself: only a slow, small push in, plus beat pulse and shake
-        zoom = 1.02 + 0.04 * _ease(since / dur)
+        # (flowing scenes: a steady framing, so one clip hands over to the next without a jump)
+        zoom = 1.04 if flowing else 1.02 + 0.04 * _ease(since / dur)
         zoom *= 1.0 + self.fx * 0.035 * pulse * (0.3 + 0.7 * inten)
         zoom *= 1.0 + self.fx * 0.09 * self._hit_punch(t)
         bw, bh = bw / zoom, bh / zoom
@@ -484,7 +559,14 @@ class Renderer:
         cx = min(max(cx, cw / 2), self.src_w - cw / 2)
         cy = min(max(cy, ch / 2), self.src_h - ch / 2)
         box = (cx - cw / 2, cy - ch / 2, cx + cw / 2, cy + ch / 2)
-        return src.resize((self.W, self.H), Image.BILINEAR, box=box)
+        frame = src.resize((self.W, self.H), Image.BILINEAR, box=box)
+        after = self._change_source(shot)
+        if after is not None:  # change over time: the "after" picture spreads in, same camera move
+            a = self._change_alpha(shot, t)
+            if a is not None:
+                af = after.resize((self.W, self.H), Image.BILINEAR, box=box)
+                frame = af if a == 1.0 else Image.composite(af, frame, a)
+        return frame
 
     def frame_at(self, t, frame_no):
         # shake depends only on the frame number, so a part of the video rendered on its own looks the same
@@ -497,8 +579,19 @@ class Renderer:
 
         since = t - shot["start"]
         dur = shot["end"] - shot["start"]
-        if shot["transition"] == "crossfade" and k > 0:
-            xf = min(1.2, 0.4 * dur)
+        if k > 0 and self.shots[k - 1].get("id", k - 1) in self._flow_ids()[0]:
+            xf = min(0.25, 0.3 * dur)  # flowing scene: no cut, a tiny blend hides the last small difference
+            if since < xf:
+                prev = self._shot_frame(self.shots[k - 1], t, inten, pulse)
+                img = Image.blend(prev, img, _ease(since / xf))
+        elif shot["transition"] == "prism" and k > 0:
+            xf = min(1.4, 0.5 * dur)  # the 70s prism lens: the new shot arrives as a fan of fading echoes
+            if since < xf:
+                prev = self._shot_frame(self.shots[k - 1], t, inten, pulse)
+                img = self._prism(prev, img, since / xf)
+        elif shot["transition"] == "crossfade" and k > 0:
+            slow = bool(self.film.p and self.film.p.get("seventies"))  # 70s look: long, dreamy dissolves
+            xf = min(2.0, 0.5 * dur) if slow else min(1.2, 0.4 * dur)
             if since < xf:
                 prev = self._shot_frame(self.shots[k - 1], t, inten, pulse)
                 img = Image.blend(prev, img, _ease(since / xf))
@@ -619,8 +712,12 @@ def part_signature(r, analysis, shots, t0, t1, settings):
     for k in range(max(k0 - 1, 0), min(k1 + 1, len(shots) - 1) + 1):  # the shot before too: crossfades
         s = shots[k]
         pic = (s.get("image_tall") if tall else None) or s.get("image")
-        used.append([k == 0, s["start"], s["end"],  # not the shot number: adding a shot renumbers later ones s.get("transition"), s.get("camera"), s.get("intensity"),
-                     s.get("section_label"), _stamp(pic) or pic, _stamp(r._clip_path(s))])
+        after = [s.get("change_to"), _stamp(s.get("change_image_tall") if (tall and s.get("image_tall"))
+                                            else s.get("change_image")), s.get("seed")] if s.get("change_to") else None
+        # not the shot number: adding a shot renumbers later ones
+        used.append([k == 0, s["start"], s["end"], s.get("transition"), s.get("camera"), s.get("intensity"),
+                     s.get("section_label"), _stamp(pic) or pic, _stamp(r._clip_path(s)), after,
+                     bool(s.get("flow"))])
     lyr = []
     lay = r.lyrics
     if lay.style and lay.lines:

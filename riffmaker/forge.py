@@ -28,7 +28,15 @@ IPA_MODULE = "CLIP-ViT-H (IPAdapter)"
 
 NEGATIVE = ("text, watermark, signature, logo, letters, caption, lowres, blurry, jpeg artifacts, "
             "deformed, disfigured, bad anatomy, extra limbs, extra fingers, mutated hands, "
-            "cropped, frame, border, nsfw, nude")
+            "cropped, frame, border")
+SAFE_NEGATIVE = ", nsfw, nude"
+# "YouTube-safe pictures" (a per-project choice in step 2, set by storyboard._ensure_forge): only then are nudity
+# words in the negative prompt. Off, nothing pushes the picture AI to cover characters up.
+SAFE = False
+
+
+def negative_prompt(negative=None):
+    return (NEGATIVE if negative is None else negative) + (SAFE_NEGATIVE if SAFE else "")
 
 _proc = None
 
@@ -264,7 +272,7 @@ def to_mono(img):
     return img.convert("L").convert("RGB")
 
 
-def txt2img(prompt, width, height, seed=-1, refs=None, hires=False, negative=NEGATIVE, model_title="",
+def txt2img(prompt, width, height, seed=-1, refs=None, hires=False, negative=None, model_title="",
             enhance=False, mono=False):
     """Generate one picture.
 
@@ -275,7 +283,7 @@ def txt2img(prompt, width, height, seed=-1, refs=None, hires=False, negative=NEG
     pf = _profile(model_title)
     payload = {
         "prompt": pf["prefix"] + prompt + pf["suffix"],
-        "negative_prompt": pf["negative"] + (MONO_NEGATIVE if mono else "") + negative,
+        "negative_prompt": pf["negative"] + (MONO_NEGATIVE if mono else "") + negative_prompt(negative),
         "width": width,
         "height": height,
         "seed": seed,
@@ -321,14 +329,14 @@ def _ref_units(refs, gray=False):
     return {"alwayson_scripts": {"ControlNet": {"args": units}}} if units else {}
 
 
-def inpaint(img, mask, prompt, seed=-1, refs=None, denoise=0.4, size=(1024, 1024), negative=NEGATIVE,
+def inpaint(img, mask, prompt, seed=-1, refs=None, denoise=0.4, size=(1024, 1024), negative=None,
             model_title="", padding=48, mono=False):
     """Redraw only the white part of `mask` (PIL 'L'), at `size` resolution ("only masked"), and paste it
     back. Used to fix faces."""
     pf = _profile(model_title)
     payload = {
         "init_images": [_b64_full(img)], "mask": _b64_full(mask.convert("RGB")),
-        "prompt": pf["prefix"] + prompt + pf["suffix"], "negative_prompt": pf["negative"] + (MONO_NEGATIVE if mono else "") + negative,
+        "prompt": pf["prefix"] + prompt + pf["suffix"], "negative_prompt": pf["negative"] + (MONO_NEGATIVE if mono else "") + negative_prompt(negative),
         "seed": seed, "steps": pf["inpaint_steps"], "cfg_scale": pf["cfg"],
         "sampler_name": pf["sampler"], "scheduler": pf["scheduler"],
         "denoising_strength": denoise, "width": size[0], "height": size[1],
@@ -339,6 +347,27 @@ def inpaint(img, mask, prompt, seed=-1, refs=None, denoise=0.4, size=(1024, 1024
     r = _req("/sdapi/v1/img2img", payload, timeout=900)
     img = Image.open(io.BytesIO(base64.b64decode(r["images"][0]))).convert("RGB")
     return to_mono(img) if mono else img
+
+
+def img2img(img, prompt, seed=-1, refs=None, denoise=0.6, negative=None, model_title="", mono=False):
+    """Redraw a whole picture from `img` (same size): keeps its layout, changes what the prompt asks.
+    Used for the "after" picture of change-over-time shots."""
+    pf = _profile(model_title)
+    w, h = img.size
+    payload = {
+        "init_images": [_b64_full(img)],
+        "prompt": pf["prefix"] + prompt + pf["suffix"],
+        "negative_prompt": pf["negative"] + (MONO_NEGATIVE if mono else "") + negative_prompt(negative),
+        "seed": seed, "steps": max(pf["inpaint_steps"], pf["steps"]), "cfg_scale": pf["cfg"],
+        "sampler_name": pf["sampler"], "scheduler": pf["scheduler"], "denoising_strength": denoise,
+        "width": w, "height": h, "resize_mode": 0, "send_images": True, "save_images": False,
+    }
+    payload.update(_ref_units(refs, gray=mono))
+    r = _req("/sdapi/v1/img2img", payload, timeout=900)
+    out = Image.open(io.BytesIO(base64.b64decode(r["images"][0]))).convert("RGB")
+    if out.size != img.size:
+        out = out.resize(img.size, Image.LANCZOS)
+    return to_mono(out) if mono else out
 
 
 def refresh_loras():

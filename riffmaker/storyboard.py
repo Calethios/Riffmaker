@@ -8,6 +8,8 @@ import random
 import threading
 from pathlib import Path
 
+from PIL import Image
+
 from . import characters as chars
 from . import forge, llm, planner, stopper
 
@@ -55,6 +57,108 @@ def is_mono(art_style):
     return art_style in MONO_STYLES
 
 
+# ---------------- grey world / colour characters / change over time ----------------
+# shot["world"]: how the world of this shot looks. shot["change_to"]: what the picture turns into during the shot
+# (a "change over time" shot), shot["change_world"]: the look after the change.
+WORLDS = {"style": "As the art style", "grey": "Grey world (only 'keep in colour' characters in colour)",
+          "colour": "Full colour"}
+AFTER_WORLDS = {"same": "Same as before the change", "colour": "Full colour",
+                "grey": "Grey world (only 'keep in colour' characters in colour)"}
+CHANGE_DENOISE = 0.6   # how much the "after" picture may differ from the "before" picture (same layout)
+CHANGE_KEYS = ("change_preview", "change_image", "change_image_tall")
+
+
+def colour_words(words):
+    """Art style words without the black & white part (for pictures drawn in colour and made grey afterwards)."""
+    w = re.sub(r"\bblack and white\s*", "", words or "", flags=re.IGNORECASE)
+    w = re.sub(r",?\s*\bmonochrome\b", "", w, flags=re.IGNORECASE)
+    return w.strip(" ,")
+
+
+def world_grey(sb, sh, after=False):
+    w = sh.get("world") or "style"
+    if after and (sh.get("change_world") or "same") != "same":
+        w = sh["change_world"]
+    return w == "grey" or (w == "style" and is_mono(sb.get("art_style")))
+
+
+def colour_chars(sb, sh):
+    """Characters with "keep in colour" ticked that are in this shot."""
+    p = (sh.get("prompt") or "").lower()
+    return [c for c in sb["refs"].get("characters", []) if c.get("keep_colour") and c.get("name")
+            and (c["name"] in (sh.get("characters") or []) or c["name"].lower() in p)]
+
+
+def has_change(sh):
+    return bool((sh.get("change_to") or "").strip())
+
+
+def draw_mono(sb, sh):
+    """Draw the picture grey right away (black & white words, grey references, grey result). Pictures with a
+    'keep in colour' character, and change-over-time shots, are drawn in colour and made grey afterwards."""
+    return world_grey(sb, sh) and not colour_chars(sb, sh) and not has_change(sh)
+
+
+def _colour_pics(c):
+    return (c.get("approved") or [])[:4] + (c.get("images") or [])[:2]
+
+
+def _colour_refs(sb, sh):
+    from . import colourkey
+    return [colourkey.ref_hist(_colour_pics(c)) for c in colour_chars(sb, sh)]
+
+
+def sync_keep_colour(project, sb):
+    """Copy the 'keep in colour' ticks (step 2, saved in characters.json) into the storyboard."""
+    changed = False
+    for c in sb["refs"].get("characters", []):
+        keep = bool(chars.get(project, c["slot"]).get("keep_colour")) if c.get("slot") else False
+        if bool(c.get("keep_colour")) != keep:
+            c["keep_colour"] = keep
+            changed = True
+    return changed
+
+
+def key_clips(sb, shots, progress=None):
+    """Moving clips of grey-world shots with a 'keep in colour' character: everything but that character turned
+    grey, frame by frame (made once, kept next to the clip). Changes the given shot dicts (the render copies).
+    Returns how many keyed clips were made now."""
+    from . import colourkey
+    if not colourkey.available():
+        return 0
+    jobs = [(s, k) for s in shots if world_grey(sb, s) and colour_chars(sb, s)
+            for k in ("clip", "clip_tall", "clip_hq", "clip_tall_hq") if s.get(k) and Path(s[k]).exists()]
+    made = 0
+    for n, (s, k) in enumerate(jobs):
+        pics = [p for c in colour_chars(sb, s) for p in _colour_pics(c)]
+        dst = colourkey.keyed_name(s[k], pics)
+        if not dst.exists():
+            if progress:
+                if made == 0 and hasattr(progress, "stage"):
+                    progress.stage("Keeping the colour characters in colour (moving clips)")
+                progress(n / len(jobs), desc=f"Moving clip {n + 1}/{len(jobs)}: keeping "
+                                             f"{', '.join(c['name'] for c in colour_chars(sb, s))} in colour")
+            colourkey.key_clip(s[k], dst, _colour_refs(sb, s), only_one_listed=len(s.get("characters") or []) <= 1,
+                               should_stop=stopper.check)
+            made += 1
+        s[k] = str(dst)
+    return made
+
+
+def finish_colour(sb, sh, img, after=False):
+    """The picture as this shot's world looks: grey (except 'keep in colour' characters) or in colour.
+    Returns (picture, note) — note says when a colour character wasn't found."""
+    if not world_grey(sb, sh, after):
+        return img, ""
+    keep = colour_chars(sb, sh)
+    from . import colourkey
+    if not keep or not colourkey.available():
+        return forge.to_mono(img), ""
+    out, found = colourkey.key_picture(img, _colour_refs(sb, sh),
+                                       only_one_listed=len(sh.get("characters") or []) <= 1)
+    return out, "" if found else f"{', '.join(c['name'] for c in keep)} not found: all grey"
+
+
 # ---------------- storage ----------------
 def path(project):
     return Path(project) / "storyboard.json"
@@ -82,14 +186,18 @@ def describe_refs(project, refs, progress=None):
         jobs += [(kind, img) for img in refs[kind]["images"]]
     todo = [(k, i) for k, i in jobs if f"{k}|{i}" not in cache]
     if todo:
-        llm.start()
-        forge.make_room()
-    for n, (kind, img) in enumerate(todo):
-        stopper.check()
-        if progress:
-            progress(n / max(len(todo), 1), desc=f"Looking at your {kind} reference {n + 1}/{len(todo)}")
-        cache[f"{kind}|{img}"] = llm.describe(img, kind)
-        cache_p.write_text(json.dumps(cache, indent=1))
+        # the story AI needs the graphics card: wait for a LoRA training or other picture work to finish first
+        if progress and GPU_LOCK.locked():
+            progress(0, desc="Waiting for the graphics card (a LoRA training or other drawing is running)")
+        with GPU_LOCK:
+            llm.start()
+            forge.make_room()
+            for n, (kind, img) in enumerate(todo):
+                stopper.check()
+                if progress:
+                    progress(n / max(len(todo), 1), desc=f"Looking at your {kind} reference {n + 1}/{len(todo)}")
+                cache[f"{kind}|{img}"] = llm.describe(img, kind)
+                cache_p.write_text(json.dumps(cache, indent=1))
     for c in refs["characters"]:
         c["descriptions"] = [cache[f"character|{i}"] for i in c["images"]]
     for kind in ("background", "mood", "style"):
@@ -130,11 +238,28 @@ OUTLINE_SCHEMA = {
     "required": ["title", "visual_style", "sections", "motifs"],
 }
 
-SYSTEM = ("You are a music video director for epic heavy metal and doom metal. You plan videos shot by shot "
-          "so they follow the music: quiet passages get slow, wide, atmospheric images; heavy riffs get "
-          "dramatic, dynamic, close, powerful images. You keep characters, places and style consistent, "
-          "and you tell a clear visual story from start to end. Keep everything suitable for YouTube "
-          "(no nudity, no gore close-ups).")
+SYSTEM_BASE = ("You are a music video director for epic heavy metal and doom metal. You plan videos shot by shot "
+               "so they follow the music: quiet passages get slow, wide, atmospheric images; heavy riffs get "
+               "dramatic, dynamic, close, powerful images. You keep characters, places and style consistent, "
+               "and you tell a clear visual story from start to end.")
+# the user's rule (2026-12-08): the video shows only who the band asked for
+NO_INVENTED = ("STRICT RULE: show ONLY the people, creatures and groups that the band's idea, story plan or "
+               "character list mention. NEVER invent new characters. NEVER show a band, musicians, singers, "
+               "instruments, amplifiers, microphones or a stage unless the band's idea or a character's PERFORMS "
+               "line mentions them. Heavy parts of the song are told with the story's own characters and "
+               "places: more drama, closer framing, more action, not a band.")
+SAFE_RULE = " Keep everything suitable for YouTube (no nudity, no gore close-ups)."
+
+
+def system_prompt():
+    """The story AI's instructions; the YouTube rule only for projects with 'YouTube-safe pictures' ticked."""
+    return SYSTEM_BASE + " " + NO_INVENTED + (SAFE_RULE if forge.SAFE else "")
+
+
+def set_safety(project):
+    """Use the project's 'YouTube-safe pictures' choice for the story AI and the picture AI."""
+    from . import pictureai
+    forge.SAFE = pictureai.youtube_safe(project)
 
 
 def _fmt(t):
@@ -180,7 +305,8 @@ def write_outline(analysis, shots, idea, refs, lyrics=None, art_style=None):
     if any(c.get("performs") for c in refs["characters"]):
         user += (" Characters marked PERFORMS are the band in this video: plan sections where they perform "
                  "(especially heavy parts and sung parts), mixed with the story.")
-    out = llm.chat(SYSTEM, user, schema=OUTLINE_SCHEMA, temperature=0.8)
+    user += " " + NO_INVENTED
+    out = llm.chat(system_prompt(), user, schema=OUTLINE_SCHEMA, temperature=0.8)
     by_idx = {s["section"]: s for s in out.get("sections", [])}
     fixed = []
     for i, _ in enumerate(analysis["sections"]):
@@ -192,7 +318,24 @@ def write_outline(analysis, shots, idea, refs, lyrics=None, art_style=None):
     return out
 
 
-def _shots_schema(n):
+FLOW_DENOISE = 0.65  # flowing scenes: the next picture is drawn over the previous one (same place and light)
+FLOW_RULE = ("FLOWING SCENES: this video is told in continuous scenes, not loose shots. A scene is one place, one "
+             "light and one continuous action told over several shots, like one camera that keeps rolling (e.g. "
+             "she pushes open the church door -> walks down the aisle -> stops at the altar -> looks up). "
+             "flows_into_next: true when the NEXT shot continues the SAME scene (same place, same light, same "
+             "people, the action carries on, the camera moves on without a cut); false when the next shot jumps "
+             "to another place, time or scene. Scenes of 2-6 shots; the last shot of this section: false. Inside a "
+             "scene keep the place, light and people the same in every prompt and let the camera move closer or "
+             "around instead of jumping; the motion of a flowing shot leads towards what the next shot shows.")
+
+
+def _flow_fields(ws, flowing):
+    """flow per written shot: only in flowing scenes, never out of a section's last shot."""
+    return [bool(flowing and w.get("flows_into_next") and k < len(ws) - 1) for k, w in enumerate(ws)]
+
+
+def _shots_schema(n, flowing=False):
+    extra = {"flows_into_next": {"type": "boolean"}} if flowing else {}
     return {
         "type": "object",
         "properties": {"shots": {"type": "array", "minItems": n, "maxItems": n, "items": {
@@ -202,8 +345,12 @@ def _shots_schema(n):
                 "prompt": {"type": "string"},
                 "motion": {"type": "string"},
                 "characters": {"type": "array", "items": {"type": "string"}},
+                "change_to": {"type": "string"},
+                "after_colour": {"type": "string", "enum": ["same", "colour", "grey"]},
+                **extra,
             },
-            "required": ["description", "prompt", "motion", "characters"]}}},
+            "required": ["description", "prompt", "motion", "characters", "change_to", "after_colour",
+                         *extra]}}},
         "required": ["shots"],
     }
 
@@ -221,7 +368,7 @@ def _repeat_note(analysis, outline, sec_idx):
     return ""
 
 
-def write_section_shots(analysis, outline, sec_idx, sec_shots, refs, notes="", lyrics=None):
+def write_section_shots(analysis, outline, sec_idx, sec_shots, refs, notes="", lyrics=None, flowing=False):
     sec = analysis["sections"][sec_idx]
     o = outline["sections"][sec_idx]
     prev_scene = outline["sections"][sec_idx - 1]["scene"] if sec_idx > 0 else "(video starts here)"
@@ -256,7 +403,7 @@ def write_section_shots(analysis, outline, sec_idx, sec_shots, refs, notes="", l
              "their looks and outfit are added automatically and must stay the same in every shot, so NEVER "
              "describe their clothes, armor, hair or face. Any other creature, monster or person must be described "
              "explicitly and visually (e.g. 'colossal stone giant with glowing red eyes'), and if it is the "
-             "focus of the shot, put it first. "
+             "focus of the shot, put it first; but only people and creatures the idea or story mentions. "
              "Do not include style words (added automatically). 15-35 words.\n"
              "- motion: one sentence for an AI video model saying how the PEOPLE and CREATURES in the picture "
              "move. NATURAL, REALISTIC movement is the default: the way a real person would move in that "
@@ -268,11 +415,21 @@ def write_section_shots(analysis, outline, sec_idx, sec_shots, refs, notes="", l
              "drifting.' Someone should move, but never in an exaggerated, jerky or unnatural way. "
              "Use plain descriptions, not character names. 15-30 words.\n"
              "- characters: names of characters visible in that shot, EXACTLY as written in the character list.\n"
+             "- change_to: ONLY when the story says something in the picture transforms during this shot (a "
+             "burning tree stops burning and grows leaves and blossoms, dead land turns green, a statue crumbles, "
+             "day turns to night): the same picture AFTER the change, as image-generator keywords with the same "
+             "framing and the same subject (15-35 words). Otherwise an empty string. Use it rarely, only for "
+             "real transformations.\n"
+             "- after_colour: for a change_to shot: 'colour' when the change brings colour or life back into a "
+             "grey or dead world, 'grey' when colour drains away, else 'same'. 'same' for all other shots.\n"
              "Characters marked PERFORMS must be shown performing in many shots, especially in heavy parts "
              "and while lyrics are sung: put the performance with its instrument or microphone in the prompt "
              "(e.g. 'medium shot, Aldric playing a flying-V electric guitar on a cliff') and in the motion. "
              "Vary the framing between shots. Higher intensity = closer, more dramatic, more motion.")
-    out = llm.chat(SYSTEM, user, schema=_shots_schema(len(sec_shots)), temperature=0.85)
+    if flowing:
+        user += "\n- " + FLOW_RULE
+    user += " " + NO_INVENTED
+    out = llm.chat(system_prompt(), user, schema=_shots_schema(len(sec_shots), flowing), temperature=0.85)
     got = out.get("shots", [])
     while len(got) < len(sec_shots):
         got.append(dict(got[-1]) if got else {"description": o["scene"], "prompt": o["scene"], "characters": []})
@@ -335,6 +492,9 @@ def write_storyboard(project, analysis, idea, refs, pace=1.0, lyric_lines=None, 
                      art_style=FROM_REFS, outline=None, on_stage=None):
     """outline: the story plan from the interview (else the AI writes the outline itself).
     on_stage(label): called when the job moves on (status panel)."""
+    set_safety(project)
+    from . import pictureai
+    flowing = pictureai.flowing(project)
     with GPU_LOCK:
         llm.start()
         forge.make_room()
@@ -359,9 +519,10 @@ def write_storyboard(project, analysis, idea, refs, pace=1.0, lyric_lines=None, 
                 continue
             stopper.check()
             sec_lyr = _section_lyrics(analysis, lyric_lines, i) or None
-            for sh, w in zip(sec_shots, write_section_shots(analysis, outline, i, sec_shots, refs, lyrics=sec_lyr)):
+            ws = write_section_shots(analysis, outline, i, sec_shots, refs, lyrics=sec_lyr, flowing=flowing)
+            for sh, w, fl in zip(sec_shots, ws, _flow_fields(ws, flowing)):
                 sh.update(description=w["description"], prompt=w["prompt"], characters=match_characters(w["characters"], refs),
-                          motion=w.get("motion", ""))
+                          motion=w.get("motion", ""), flow=fl, **_change_fields(w))
         rng = random.Random()
         for sh in shots:
             sh["seed"] = rng.randint(1, 2**31 - 1)
@@ -371,6 +532,13 @@ def write_storyboard(project, analysis, idea, refs, pace=1.0, lyric_lines=None, 
         save(project, sb)
         llm.unload()
         return sb
+
+
+def _change_fields(w):
+    """change_to / change_world from the shot writer (a transformation during the shot, or nothing)."""
+    change = (w.get("change_to") or "").strip()
+    after = w.get("after_colour") if w.get("after_colour") in AFTER_WORLDS else "same"
+    return {"change_to": change if len(change) > 8 else "", "change_world": after if change else "same"}
 
 
 def match_characters(names, refs):
@@ -394,19 +562,24 @@ def match_characters(names, refs):
 
 
 def rewrite_section(project, analysis, sb, sec_idx, notes, lyric_lines=None, progress=None):
+    set_safety(project)
     with GPU_LOCK:
         llm.start()
         forge.make_room()
         if progress:
             progress(0.1, desc=f"Rewriting section {sec_idx + 1}")
         sec_shots = [s for s in sb["shots"] if s["section"] == sec_idx]
+        from . import pictureai
+        flowing = pictureai.flowing(project)
         new = write_section_shots(analysis, sb["outline"], sec_idx, sec_shots, sb["refs"], notes=notes,
-                                  lyrics=_section_lyrics(analysis, lyric_lines, sec_idx) or None)
+                                  lyrics=_section_lyrics(analysis, lyric_lines, sec_idx) or None, flowing=flowing)
         rng = random.Random()
-        for sh, w in zip(sec_shots, new):
+        for sh, w, fl in zip(sec_shots, new, _flow_fields(new, flowing)):
+            sh["flow"] = fl
             sh.update(description=w["description"], prompt=w["prompt"], characters=match_characters(w["characters"], sb["refs"]),
                       motion=w.get("motion", ""), seed=rng.randint(1, 2**31 - 1), preview=None, image=None,
-                      image_tall=None, clip=None, clip_tall=None)
+                      image_tall=None, clip=None, clip_tall=None, **_change_fields(w))
+            _drop_change_pictures(sh)
         save(project, sb)
         llm.unload()
         return [s["id"] for s in sec_shots]
@@ -422,9 +595,14 @@ def is_performing(shot):
     return any(w in t for w in PERFORM_WORDS)
 
 
-def full_prompt(sb, shot):
+def full_prompt(sb, shot, mono=None, after=False):
     """Action first (the image AI listens most to the start of a prompt), then looks, mood, style.
-    The image AI doesn't know names, so names become a short label like 'old knight'."""
+    The image AI doesn't know names, so names become a short label like 'old knight'.
+    mono: drawn grey right away (default: draw_mono). after: the prompt of the picture after the change."""
+    if mono is None:
+        mono = draw_mono(sb, shot)
+    if after:
+        shot = dict(shot, prompt=shot.get("change_to") or shot.get("prompt", ""))
     refs = sb["refs"]
     text = shot.get("prompt", "")
     extras = []
@@ -463,12 +641,15 @@ def full_prompt(sb, shot):
     preset = art_style_text(sb)
     if preset:  # art style toggle: the preset decides the look (mood notes still set the atmosphere)
         mood = refs["mood"].get("notes", "").strip()
-        mono = "(black and white, monochrome:1.3)" if is_mono(sb.get("art_style")) else ""
+        if not mono:  # drawn in colour (made grey afterwards where needed): no black & white words
+            preset = colour_words(preset)
+        mono = "(black and white, monochrome:1.3)" if mono else ""
         parts = [text] + extras + [mono, mood, preset, "highly detailed, cinematic composition"]
     else:
         style = sb["outline"].get("visual_style", "")
         mood = _group_text(refs, "mood", 1)
-        parts = [text] + extras + [mood, style, "masterpiece, highly detailed, cinematic composition"]
+        parts = [text] + extras + ["(black and white, monochrome:1.3)" if mono else "", mood, style,
+                                   "masterpiece, highly detailed, cinematic composition"]
     return ", ".join(p.strip(" ,") for p in parts + loras if p and p.strip(" ,"))
 
 
@@ -516,6 +697,7 @@ def _ensure_forge(progress, project=None, art_style=None):
     from . import pictureai
     llm.unload()
     key = pictureai.for_project(project, art_style) if project else None
+    forge.SAFE = pictureai.youtube_safe(project)  # the project's "YouTube-safe pictures" choice
     model = forge.ensure_model(key, progress=progress)  # starts Forge with the project's picture AI
     forge.reload_model()
     return model
@@ -536,6 +718,10 @@ def sync_loras(project, sb):
         if c.get("lora") != lora:
             c["lora"] = lora
             changed = True
+        keep = bool(chars.get(project, c.get("slot", 0)).get("keep_colour")) if c.get("slot") else False
+        if bool(c.get("keep_colour")) != keep:  # "keep in colour" ticked or unticked in step 2
+            c["keep_colour"] = keep
+            changed = True
         appr = [p for p in chars.get(project, c.get("slot", 0)).get("approved", []) if Path(p).exists()]
         if c.get("slot") and appr and appr != c.get("approved"):
             c["approved"] = appr
@@ -543,6 +729,74 @@ def sync_loras(project, sb):
     if any(c.get("lora") for c in sb["refs"]["characters"]):
         forge.refresh_loras()
     return changed
+
+
+def flow_prev(sb, sh, key):
+    """Flowing scenes: the picture of the shot that flows into this one (drawn first, same place and light)."""
+    shots = sb["shots"]
+    i = next((k for k, s in enumerate(shots) if s is sh or s["id"] == sh["id"]), 0)
+    if i == 0:
+        return None
+    prev = shots[i - 1]
+    if not prev.get("flow") or has_change(prev) or has_change(sh):
+        return None
+    p = prev.get(key)
+    try:
+        return Image.open(p).convert("RGB") if p and Path(p).exists() else None
+    except OSError:
+        return None
+
+
+def draw_shot(sb, sh, size, model, seed, hires=False, enhance=False, facefix=False, progress_note=None,
+              prev=None):
+    """One shot's picture, in its world's colours, plus the picture it changes into (change-over-time shots).
+    prev = the picture of the shot that flows into this one: this one is drawn over it (same place and light).
+    Returns (picture, seed, after picture or None, note)."""
+    from . import facefix as ff
+    mono = draw_mono(sb, sh)
+    prompt = full_prompt(sb, sh, mono=mono)
+    if prev is not None:
+        if seed is None or seed < 0:
+            seed = random.randint(1, 2**31 - 1)
+        if progress_note:
+            progress_note("continuing the scene from the shot before")
+        small = prev if prev.size == tuple(size) else prev.resize(tuple(size), Image.LANCZOS)
+        img = forge.img2img(small, prompt, seed=seed, refs=shot_refs(sb, sh), denoise=FLOW_DENOISE,
+                            model_title=model, mono=mono)
+        scale = 2.0 if enhance else 1.5 if hires else 1.0
+        if scale > 1:  # as big as a normally drawn picture, with fresh detail
+            big = (round(size[0] * scale), round(size[1] * scale))
+            img = forge.img2img(img.resize(big, Image.LANCZOS), prompt, seed=seed, refs=shot_refs(sb, sh),
+                                denoise=0.35, model_title=model, mono=mono)
+    else:
+        img, seed = forge.txt2img(prompt, *size, seed=seed, refs=shot_refs(sb, sh), hires=hires, enhance=enhance,
+                                  model_title=model, mono=mono)
+    if facefix:
+        if progress_note:
+            progress_note("fixing faces")
+        img, _ = ff.fix(img, prompt, face_ref=_face_ref(sb, sh), seed=seed, model_title=model, mono=mono)
+    after, note2 = None, ""
+    if has_change(sh):
+        if progress_note:
+            progress_note("drawing the picture after the change")
+        ap = full_prompt(sb, sh, mono=False, after=True)
+        refs = shot_refs(sb, dict(sh, prompt=sh["change_to"]))
+        small = img if img.size == tuple(size) else img.resize(tuple(size), Image.LANCZOS)
+        # the change at the normal size (where the layout lives), then made big the same way as the picture
+        after = forge.img2img(small, ap, seed=seed, refs=refs, denoise=CHANGE_DENOISE, model_title=model)
+        if after.size != img.size:
+            after = forge.img2img(after.resize(img.size, Image.LANCZOS), ap, seed=seed, refs=refs,
+                                  denoise=0.35, model_title=model)
+        if facefix:
+            after, _ = ff.fix(after, ap, face_ref=_face_ref(sb, sh), seed=seed, model_title=model)
+        after, note2 = finish_colour(sb, sh, after, after=True)
+    img, note = finish_colour(sb, sh, img)
+    return img, seed, after, note or note2
+
+
+def _drop_change_pictures(sh, keys=CHANGE_KEYS):
+    for k in keys:
+        sh.pop(k, None)
 
 
 def make_previews(project, sb, ids=None, new_seed=False, progress=None):
@@ -564,8 +818,8 @@ def make_previews(project, sb, ids=None, new_seed=False, progress=None):
                 progress(n / max(len(targets), 1), desc=f"Preview picture {n + 1}/{len(targets)}")
             if new_seed:
                 sh["seed"] = random.randint(1, 2**31 - 1)
-            img, seed = forge.txt2img(full_prompt(sb, sh), *PREVIEW_SIZE, seed=sh["seed"],
-                                      refs=shot_refs(sb, sh), model_title=model, mono=is_mono(sb.get("art_style")))
+            img, seed, after, note = draw_shot(sb, sh, PREVIEW_SIZE, model, sh["seed"],
+                                               prev=flow_prev(sb, sh, "preview"))
             sh["seed"] = seed
             p = project / "previews" / f"shot_{sh['id']:03d}_{seed}.jpg"
             img.thumbnail((768, 768))
@@ -573,8 +827,16 @@ def make_previews(project, sb, ids=None, new_seed=False, progress=None):
             sh["preview"] = str(p)
             # approved look changed -> finals and motion clips need redoing
             sh["image"] = sh["image_tall"] = sh["clip"] = sh["clip_tall"] = None
-            for k in ("clip_hq", "clip_tall_hq", "image_hq", "image_tall_hq", "own_picture"):
+            for k in ("clip_hq", "clip_tall_hq", "image_hq", "image_tall_hq", "own_picture", "colour_note"):
                 sh.pop(k, None)  # the old sharpened clips / flags belong to the old picture
+            _drop_change_pictures(sh)
+            if after is not None:
+                pa = project / "previews" / f"shot_{sh['id']:03d}_{seed}_after.jpg"
+                after.thumbnail((768, 768))
+                after.save(pa, quality=88)
+                sh["change_preview"] = str(pa)
+            if note:
+                sh["colour_note"] = note
             save(project, sb)
         watchdog.piece(project, None, None)
     return sb
@@ -599,8 +861,10 @@ def compare_models(project, sb, shot_id, keys, progress=None):
             model = forge.ensure_model(key)
             if model != pictureai.MODELS[key]["file"]:
                 continue  # Forge couldn't load it
-            img, _ = forge.txt2img(full_prompt(sb, sh), *PREVIEW_SIZE, seed=sh["seed"], refs=shot_refs(sb, sh),
-                                   model_title=model, mono=is_mono(sb.get("art_style")))
+            mono = draw_mono(sb, sh)
+            img, _ = forge.txt2img(full_prompt(sb, sh, mono=mono), *PREVIEW_SIZE, seed=sh["seed"],
+                                   refs=shot_refs(sb, sh), model_title=model, mono=mono)
+            img, _ = finish_colour(sb, sh, img)
             p = project / "previews" / f"compare_{sh['id']:03d}_{key}.jpg"
             img.thumbnail((768, 768))
             img.save(p, quality=88)
@@ -617,6 +881,7 @@ def restyle(project, sb, art_style, progress=None):
         sh["preview"] = sh["image"] = sh["image_tall"] = sh["clip"] = sh["clip_tall"] = None
         for k in ("clip_hq", "clip_tall_hq", "image_hq", "image_tall_hq"):
             sh.pop(k, None)
+        _drop_change_pictures(sh)
     save(project, sb)
     return make_previews(project, sb, progress=progress)
 
@@ -642,7 +907,8 @@ def make_finals(project, sb, tall=True, progress=None, wide=True, ids=None, enha
     shots = [s for s in sb["shots"] if ids is None or s["id"] in ids]
 
     def todo(s, key):
-        return not s.get(key) or (enhance and not s.get(key + "_hq"))
+        return (not s.get(key) or (enhance and not s.get(key + "_hq"))
+                or (has_change(s) and not s.get("change_" + key) and not s.get("own_picture")))
     jobs = [(s, "wide") for s in shots if todo(s, "image")] if wide else []
     if tall:
         jobs += [(s, "tall") for s in shots if todo(s, "image_tall") and (tall_ids is None or s["id"] in tall_ids)]
@@ -659,21 +925,28 @@ def make_finals(project, sb, tall=True, progress=None, wide=True, ids=None, enha
             if progress:
                 progress(n / max(len(jobs), 1), desc=f"Final picture {n + 1}/{len(jobs)} ({'16:9' if kind == 'wide' else '9:16'})")
             size = PREVIEW_SIZE if kind == "wide" else TALL_SIZE
-            prompt = full_prompt(sb, sh)
-            mono = is_mono(sb.get("art_style"))
-            img, _ = forge.txt2img(prompt, *size, seed=sh["seed"], refs=shot_refs(sb, sh),
-                                   hires=True, enhance=enhance, model_title=model, mono=mono)
-            if facefix:
+            label = f"Final picture {n + 1}/{len(jobs)}"
+
+            def note(what, n=n, label=label):
                 if progress:
-                    progress(n / max(len(jobs), 1), desc=f"Final picture {n + 1}/{len(jobs)}: fixing faces")
-                img, _ = ff.fix(img, prompt, face_ref=_face_ref(sb, sh), seed=sh["seed"], model_title=model,
-                                mono=mono)
+                    progress(n / max(len(jobs), 1), desc=f"{label}: {what}")
+            img, _, after, cnote = draw_shot(sb, sh, size, model, sh["seed"], hires=True, enhance=enhance,
+                                             facefix=facefix, progress_note=note,
+                                             prev=flow_prev(sb, sh, "image" if kind == "wide" else "image_tall"))
             key = "image" if kind == "wide" else "image_tall"
             # the seed in the name: shot numbers move when shots are split or removed, names must stay unique
-            p = project / "final_pictures" / f"shot_{sh['id']:03d}_{sh['seed']}_{kind}{'_hq' if enhance else ''}.png"
+            stem = f"shot_{sh['id']:03d}_{sh['seed']}_{kind}{'_hq' if enhance else ''}"
+            p = project / "final_pictures" / f"{stem}.png"
             img.save(p)
             sh[key] = str(p)
             sh[key + "_hq"] = enhance
+            sh.pop("change_" + key, None)
+            if after is not None:
+                pa = project / "final_pictures" / f"{stem}_after.png"
+                after.save(pa)
+                sh["change_" + key] = str(pa)
+            if cnote:
+                sh["colour_note"] = cnote
             save(project, sb)
         watchdog.piece(project, None, None)
     return sb
@@ -772,7 +1045,8 @@ def quality(sh):
     return q
 
 
-_VERSION_KEYS = ("preview", "seed", "check", "likeness", "image", "image_tall", "clip", "clip_tall")
+_VERSION_KEYS = ("preview", "seed", "check", "likeness", "image", "image_tall", "clip", "clip_tall",
+                 "change_preview", "change_image", "change_image_tall", "colour_note")
 
 
 def check_and_fix(project, sb, ids=None, progress=None, threshold=6, rounds=1, best_of=False, only_new=False):
@@ -924,4 +1198,7 @@ def use_own_picture(project, sb, i, picture):
         s[k] = None
     s.pop("check", None)
     s.pop("likeness", None)
+    s.pop("colour_note", None)
+    _drop_change_pictures(s)
+    s["change_to"] = ""  # the band's own picture shows as it is
     return str(dst)

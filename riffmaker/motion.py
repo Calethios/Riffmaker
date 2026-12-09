@@ -36,11 +36,36 @@ def available():
 
 
 # ---------------- which shots move ----------------
-def wants_motion(shot, mode):
+def flows(sb, i):
+    """Shot i flows into shot i+1 without a cut (flowing scenes): its clip ends on the next shot's picture."""
+    shots = sb["shots"]
+    if not (0 <= i < len(shots) - 1) or not shots[i].get("flow"):
+        return False
+    return not any((shots[k].get("change_to") or "").strip() for k in (i, i + 1))
+
+
+def flow_ids(sb):
+    """Ids of the shots that flow into the next one or that a shot flows into: they all need moving clips."""
+    out = set()
+    for i, sh in enumerate(sb["shots"]):
+        if flows(sb, i):
+            out |= {sh["id"], sb["shots"][i + 1]["id"]}
+    return out
+
+
+def moving_ids(sb, mode):
+    """Ids of all shots that get a moving clip in this motion mode (shots in flowing scenes always do)."""
+    fl = flow_ids(sb) if not mode.startswith("Off") else set()
+    return {s["id"] for s in sb["shots"] if wants_motion(s, mode, s["id"] in fl)}
+
+
+def wants_motion(shot, mode, flowing=False):
     c = shot.get("motion_choice", "Auto")
+    if (shot.get("change_to") or "").strip():
+        return False  # change-over-time shots blend two still pictures (a moving clip wouldn't line up)
     if c == "Never" or mode.startswith("Off"):
         return False
-    if c == "Always":
+    if c == "Always" or flowing:
         return True
     if mode.startswith("Every"):
         return True
@@ -52,10 +77,12 @@ def clip_seconds(shot, cap=MAX_CLIP):
     return round(min(max(shot["end"] - shot["start"], MIN_CLIP), cap), 2)
 
 
-def priority(shot, chosen=False):
+def priority(shot, chosen=False, flowing=False):
     """Which shots get a moving clip first when time is short."""
     if chosen or shot.get("motion_choice") == "Always":
         return 3.0
+    if flowing:
+        return 2.5  # a flowing scene with a missing clip would cut after all
     return (1.0 if shot.get("energy") == "heavy" else 0.0) + float(shot.get("intensity", 0))
 
 
@@ -63,7 +90,9 @@ def motion_prompt(shot):
     m = (shot.get("motion") or "").strip()
     if m:
         return m
-    base = (shot.get("description") or shot.get("prompt") or "").strip().rstrip(".")
+    # after the band changed the picture text the old description may still describe the old picture
+    first = ("prompt", "description") if shot.get("motion_follows_picture") else ("description", "prompt")
+    base = (shot.get(first[0]) or shot.get(first[1]) or "").strip().rstrip(".")
     # natural movement is the default; the shot's own words (description/prompt) say if there is an action
     heavy = shot.get("energy") == "heavy" or shot.get("intensity", 0) >= 0.6
     extra = ("The figures move naturally and realistically, doing what the scene shows, hair and cloth moving, "
@@ -101,11 +130,12 @@ def plan_jobs(project, sb, mode, kinds=("wide",), ids=None, tall_window=None, ca
     tall_window=(start, end) limits vertical clips to that part of the song (e.g. the Shorts clip)."""
     project = Path(project).resolve()
     jobs = []
+    in_flow = flow_ids(sb) if not mode.startswith("Off") else set()
     for kind in kinds:
-        for sh in sb["shots"]:
+        for i, sh in enumerate(sb["shots"]):
             if ids is not None and sh["id"] not in ids:
                 continue
-            if ids is None and not wants_motion(sh, mode):
+            if ids is None and not wants_motion(sh, mode, sh["id"] in in_flow):
                 continue
             if kind == "tall" and tall_window and (sh["end"] <= tall_window[0] or sh["start"] >= tall_window[1]):
                 continue
@@ -116,16 +146,26 @@ def plan_jobs(project, sb, mode, kinds=("wide",), ids=None, tall_window=None, ca
             secs = clip_seconds(sh, cap)
             # the picture is defined by its prompt + seed (preview and final look the same), so a clip
             # made from the preview stays valid after the final pictures are drawn
-            sig = hashlib.md5(f"{sh.get('prompt')}|{sh.get('seed', 0)}|{sb.get('art_style', '')}|{prompt}"
-                              .encode()).hexdigest()[:8]
+            end = None
+            if flows(sb, i) and not mode.startswith("Off"):
+                nxt = sb["shots"][i + 1]
+                end = _source_picture(nxt, kind)
+                end = str(Path(end).resolve()) if end and Path(end).exists() else None
+            key = f"{sh.get('prompt')}|{sh.get('seed', 0)}|{sb.get('art_style', '')}|{prompt}"
+            if end:  # the clip ends on the next shot's picture: a new next picture needs a new clip
+                key += f"|flow|{nxt.get('prompt')}|{nxt.get('seed', 0)}|{Path(end).name}"
+            sig = hashlib.md5(key.encode()).hexdigest()[:8] + ("_flow" if end else "")
             have = _existing_clip(project, sh, kind, sig, res)
             if have:  # already made (maybe in a run that was stopped)
                 sh[_clip_key(kind)] = str(have.resolve())
                 continue
             out = project / "clips" / f"shot_{sh['id']:03d}_{kind}_{sig}_r{res}_{secs:.1f}s.mp4"
-            jobs.append({"id": f"{sh['id']}|{kind}", "image": str(Path(pic).resolve()), "prompt": prompt,
-                         "seconds": secs, "seed": int(sh.get("seed", 1)) % (2**31), "out": str(out.resolve()),
-                         "res": int(res), "prio": priority(sh, ids is not None)})
+            job = {"id": f"{sh['id']}|{kind}", "image": str(Path(pic).resolve()), "prompt": prompt,
+                   "seconds": secs, "seed": int(sh.get("seed", 1)) % (2**31), "out": str(out.resolve()),
+                   "res": int(res), "prio": priority(sh, ids is not None, sh["id"] in in_flow)}
+            if end:
+                job["end_image"] = end
+            jobs.append(job)
     return jobs
 
 

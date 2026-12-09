@@ -2,7 +2,7 @@
 # Installs Python 3.10 + Riffmaker's packages (with uv), then downloads the chosen parts.
 # Every step can be run again: finished downloads are kept, interrupted ones continue.
 param(
-    [string]$Parts = "forge,dreamshaper,face_finder",   # parts to download (components.json keys)
+    [string]$Parts = "forge,dreamshaper,face_finder,person_finder",   # parts to download (components.json keys)
     [string]$ForgeDir = "",       # an existing Forge folder (instead of downloading Forge)
     [string]$OllamaExe = "",      # an existing ollama.exe
     [string]$FramePackDir = "",   # an existing FramePack folder

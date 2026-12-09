@@ -36,6 +36,13 @@
    "dest": "{root}/models/face_yolov8n.pt",
    "sha256": "70b640f8f60b1cf0dcc72f30caf3da9495eb2fb6509da48c53374ad6806e6a9c", "bytes": 6230011
   },
+  "person_finder": {
+   "label": "Person-outline finder (keeps 'keep in colour' characters in colour)",
+   "kind": "file", "required": true, "version": "1", "size_gb": 0.01,
+   "url": "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n-seg.pt",
+   "dest": "{root}/models/yolo11n-seg.pt",
+   "sha256": "55ed65c56c91713d23e8402371c6c49a6fd84f257f7dce452e8d70e41dcbe152", "bytes": 6182636
+  },
   "realvis": {
    "label": "RealVisXL V5.0 Lightning (photo look, cinematic and black & white horror)",
    "kind": "file", "required": false, "version": "5.0", "size_gb": 7,

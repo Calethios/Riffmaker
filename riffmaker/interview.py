@@ -17,8 +17,13 @@ SYSTEM = ("You are an experienced music video director for epic heavy metal and 
           "energy, big hits), read the lyrics and looked at their reference pictures. Ask short, concrete "
           "questions, ONE at a time, each about a specific moment of THIS song (name the part and its time), a "
           "lyric line, a character or a reference picture. Offer 3 or 4 vivid, different suggestions the band can "
-          "simply click; they must fit the band's idea and pictures. Plain words, no jargon. Keep everything "
-          "suitable for YouTube (no nudity, no gore close-ups).")
+          "simply click; they must fit the band's idea and pictures. Plain words, no jargon. ")
+
+
+def _system():
+    from .storyboard import NO_INVENTED, SAFE_RULE
+    from . import forge
+    return SYSTEM + NO_INVENTED + (SAFE_RULE if forge.SAFE else "")
 
 QUESTION_SCHEMA = {
     "type": "object",
@@ -132,7 +137,7 @@ def next_question(analysis, idea, refs, lyric_lines, qa, art_style=None):
             f"(literal or symbolic); the turning point; the ending image; anything that must NOT appear. "
             f"Always mention the part number and time you are asking about. "
             f"Set done=true (question empty) only when you have enough to plan every part.")
-    out = llm.chat(SYSTEM, user, schema=QUESTION_SCHEMA, temperature=0.7)
+    out = llm.chat(_system(), user, schema=QUESTION_SCHEMA, temperature=0.7)
     out["suggestions"] = [s.strip() for s in out.get("suggestions", []) if s.strip()][:4]
     return out
 
@@ -151,7 +156,7 @@ def make_plan(analysis, idea, refs, lyric_lines, qa, art_style=None):
             f"characters (the character names EXACTLY as given above, letter for letter), motif (the recurring image used in this part, "
             f"or empty). Repeating parts (same sound letter) reuse their motif so they feel familiar. The biggest "
             f"visual moments land on the heaviest parts and their big hits.")
-    out = llm.chat(SYSTEM, user, schema=PLAN_SCHEMA, temperature=0.75)
+    out = llm.chat(_system(), user, schema=PLAN_SCHEMA, temperature=0.75)
     by_idx = {s.get("section"): s for s in out.get("sections", [])}
     fixed = []
     for i in range(n):
